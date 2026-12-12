@@ -39,6 +39,9 @@ MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
 RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
+for _f in (RUNNER, FETCHER):           # a file that was not committed to the repo is the most common deploy mistake
+    if not os.path.exists(_f):
+        print('[sandbox] MISSING FILE in the repo: ' + os.path.basename(_f) + ' (it must sit next to index.py)', file=sys.stderr, flush=True)
 fgate = threading.Semaphore(2)         # up to two page reads at a time
 
 # ---- what code is not allowed to do (best effort, checked before anything runs) ----
@@ -225,6 +228,8 @@ def run():
         return jsonify(ok=False, error='No code.'), 400
     if len(code) > MAX_CODE:
         return jsonify(ok=False, error='That program is too long to run here.'), 413
+    if not os.path.exists(RUNNER):
+        return jsonify(ok=False, error='runner.py is missing from the sandbox repo (it must sit next to index.py).'), 503
     why = check(code)
     if why:
         return jsonify(ok=True, blocked=why, stdout='', stderr='', exit=None, timedOut=False, ms=0, files=[])
