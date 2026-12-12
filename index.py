@@ -23,9 +23,31 @@ from flask import Flask, jsonify, request
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-try:
-    import fetcher            # only used for its address check; the page itself is read in a separate process
-except Exception:             # a missing fetcher.py must not take the whole service down
+
+
+def find_file(name):
+    """Path of a file next to index.py, found even if GitHub or Windows capitalised it (Runner.py, Fetcher.py)."""
+    exact = os.path.join(HERE, name)
+    if os.path.exists(exact):
+        return exact
+    try:
+        for f in os.listdir(HERE):
+            if f.lower() == name.lower():
+                return os.path.join(HERE, f)
+    except OSError:
+        pass
+    return exact
+
+
+RUNNER = find_file('runner.py')
+FETCHER = find_file('fetcher.py')
+fetcher = None
+try:                              # only used for its address check; the page itself is read in a separate process
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location('fetcher_mod', FETCHER)
+    fetcher = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(fetcher)
+except Exception:                 # a missing fetcher.py must not take the whole service down
     fetcher = None
 
 app = Flask(__name__)
@@ -36,8 +58,6 @@ WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '25')), 40))   # seconds
 MAX_CODE = 40000
 MAX_TEXT = 20000                       # characters of output kept
 MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
-RUNNER = os.path.join(HERE, 'runner.py')
-FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
 for _f in (RUNNER, FETCHER):           # a file that was not committed to the repo is the most common deploy mistake
     if not os.path.exists(_f):
