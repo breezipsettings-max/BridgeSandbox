@@ -1,10 +1,13 @@
-"""Reads ONE web page for the chat site's Web agent and prints a JSON result.
+"""Reads ONE web page, or runs ONE web search, for the chat site and prints a JSON result.
 
-Started by index.py as:  python -I fetcher.py <url>   (empty environment, CPU and memory limits, no files)
+Started by index.py as:  python -I fetcher.py <url> [max_chars]      (reads a page: HTML, text, JSON or PDF)
+                         python -I fetcher.py --search <words> [n]   (searches the web)
+(empty environment, CPU and memory limits, no files). The sandbox's web.py helper imports this file too.
 It can only make normal web connections (ports 80 and 443) to PUBLIC addresses. The check happens at
 connection time, so it also holds for redirects and for names that point to private addresses.
-It reads text only (HTML or plain text), never runs JavaScript, never logs in, never clicks anything.
+It reads text only, never runs JavaScript, never logs in, never clicks anything.
 """
+import io
 import ipaddress
 import json
 import re
@@ -18,18 +21,21 @@ from html.parser import HTMLParser
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+    'Accept': 'text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5',
     'Accept-Language': 'en-US,en;q=0.9',
     'Accept-Encoding': 'identity',
     'Cache-Control': 'no-cache',
 }
 PORTS = (80, 443)        # the only ports a page may be fetched from
-MAX_BYTES = 1000000      # bytes downloaded
-MAX_TEXT = 8000          # characters of page text returned
+MAX_BYTES = 2500000      # bytes downloaded
+MAX_TEXT = 8000          # characters of page text returned when nothing else is asked
+HARD_TEXT = 30000        # most characters of page text ever returned
+MAX_PDF_PAGES = 40
 MAX_LINKS = 30
 MAX_REDIRECTS = 5
 TIMEOUT = 10             # seconds per network step
-OK_TYPES = ('text/html', 'application/xhtml+xml', 'text/plain', 'text/markdown', 'application/json')
+OK_TYPES = ('text/html', 'application/xhtml+xml', 'text/plain', 'text/markdown', 'application/json', 'text/csv', 'text/xml',
+            'application/xml', 'application/rss+xml', 'application/atom+xml', 'application/pdf')
 
 
 def ip_ok(ip):
@@ -219,7 +225,33 @@ def decode(data, ctype_header, ctype_params):
         return data.decode('utf-8', 'replace')
 
 
-def fetch(url):
+def pdf_text(raw):
+    """(title, text) of a PDF with a text layer. Scanned pictures have none."""
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        return '', ''
+    try:
+        rd = PdfReader(io.BytesIO(raw))
+        parts = []
+        for i, pg in enumerate(rd.pages[:MAX_PDF_PAGES]):
+            t = (pg.extract_text() or '').strip()
+            if t:
+                parts.append('[page %d]\n%s' % (i + 1, t))
+            if sum(len(x) for x in parts) > HARD_TEXT * 2:
+                break
+        title = ''
+        try:
+            title = str((rd.metadata or {}).get('/Title') or '')
+        except Exception:
+            pass
+        return title.strip()[:200], '\n\n'.join(parts)
+    except Exception:
+        return '', ''
+
+
+def fetch(url, max_chars=None):
+    max_text = max(500, min(int(max_chars or MAX_TEXT), HARD_TEXT))
     ok, why = check_url(url)
     if not ok:
         return {'fetched': False, 'error': why}
@@ -251,7 +283,7 @@ def fetch(url):
     ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
     if ctype and ctype not in OK_TYPES:
         return {'fetched': False, 'status': status, 'url': final, 'type': ctype,
-                'error': 'That is not a web page or text file (it is %s). Only web pages and plain text can be read.' % ctype}
+                'error': 'That is not a web page or text file (it is %s). Only web pages, PDFs and plain text can be read.' % ctype}
     params = (resp.headers.get('Content-Type') or '').partition(';')[2]
     try:
         raw = resp.read(MAX_BYTES + 1)
@@ -264,34 +296,139 @@ def fetch(url):
             raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, MAX_BYTES * 2)
         except Exception:
             return {'fetched': False, 'status': status, 'url': final, 'error': 'The page could not be decoded.'}
-    body = decode(raw, ctype, params)
-    if ctype in ('text/html', 'application/xhtml+xml', ''):
+    if ctype == 'application/pdf':
+        title, text = pdf_text(raw)
+        links = []
+    elif ctype in ('text/html', 'application/xhtml+xml', ''):
         p = Extract(final)
         try:
-            p.feed(body)
+            p.feed(decode(raw, ctype, params))
             p.close()
         except Exception:
             pass
         title, text, links = p.result()
     else:
-        title, text, links = '', re.sub(r'\n{3,}', '\n\n', body).strip(), []
-    truncated = cut_download or len(text) > MAX_TEXT
-    if len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT].rsplit(None, 1)[0] if re.search(r'\s', text[MAX_TEXT - 200:MAX_TEXT]) else text[:MAX_TEXT]
+        title, text, links = '', re.sub(r'\n{3,}', '\n\n', decode(raw, ctype, params)).strip(), []
+    truncated = cut_download or len(text) > max_text
+    if len(text) > max_text:
+        text = text[:max_text].rsplit(None, 1)[0] if re.search(r'\s', text[max_text - 200:max_text]) else text[:max_text]
     if not text:
         return {'fetched': False, 'status': status, 'url': final, 'title': title,
-                'error': 'The page has no readable text (it may need JavaScript, or it is empty).'}
+                'error': 'The page has no readable text (it may need JavaScript, or it is empty, or it is a scanned PDF).'}
     return {'fetched': True, 'status': status, 'url': final, 'title': title, 'type': ctype or 'text/html',
             'text': text, 'truncated': truncated, 'links': links}
 
 
+# ---------------------------------------------------------------- web search
+def _http(url, data=None, timeout=TIMEOUT, accept=None):
+    """Plain text of one address (search and JSON data). Same public-address rules as everything else here."""
+    h = dict(HEADERS)
+    if accept:
+        h['Accept'] = accept
+    if data:
+        h['Content-Type'] = 'application/x-www-form-urlencoded'
+    resp = urllib.request.build_opener(Redir).open(urllib.request.Request(url, data=data, headers=h), timeout=timeout)
+    return resp.read(700000).decode('utf-8', 'replace')
+
+
+def download(url, max_bytes=8 * 1024 * 1024):
+    """(bytes, content_type, final_url) of one public address, any file type, up to max_bytes. Raises ValueError with a plain reason."""
+    ok, why = check_url(url)
+    if not ok:
+        raise ValueError(why)
+    h = dict(HEADERS, Accept='*/*')
+    resp = urllib.request.build_opener(Redir).open(urllib.request.Request(url.strip(), headers=h), timeout=20)
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError('That file is bigger than %d MB.' % (max_bytes // 1048576))
+    return raw, (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower(), resp.geturl()
+
+
+def _plain(h):
+    h = re.sub(r'<[^>]*>', '', h or '')
+    h = h.replace('&amp;', '&').replace('&quot;', '"').replace('&#x27;', "'").replace('&#39;', "'").replace('&lt;', '<').replace('&gt;', '>')
+    return re.sub(r'\s+', ' ', h).strip()
+
+
+def _unwrap(href):
+    """DuckDuckGo wraps every result address in a redirect: pull the real one out."""
+    href = (href or '').replace('&amp;', '&')
+    m = re.search(r'[?&]uddg=([^&]+)', href)
+    if m:
+        try:
+            href = urllib.parse.unquote(m.group(1))
+        except Exception:
+            return ''
+    if href.startswith('//'):
+        href = 'https:' + href
+    if not re.match(r'https?://', href) or 'duckduckgo.com/y.js' in href or re.match(r'https?://duckduckgo\.com/?\?', href):
+        return ''
+    return href
+
+
+def _parse_ddg_html(html, n):
+    out = []
+    for m in re.finditer(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>(?:[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)</a>)?', html):
+        url = _unwrap(m.group(1))
+        if url:
+            out.append({'title': _plain(m.group(2))[:140], 'url': url, 'snippet': _plain(m.group(3))[:300]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _parse_ddg_lite(html, n):
+    out = []
+    links = re.findall(r"<a[^>]*href=\"([^\"]+)\"[^>]*class=['\"]result-link['\"][^>]*>([\s\S]*?)</a>", html)
+    if not links:   # attribute order differs between page versions
+        links = [(m[0], m[1]) for m in re.findall(r"<a[^>]*class=['\"]result-link['\"][^>]*href=\"([^\"]+)\"[^>]*>([\s\S]*?)</a>", html)]
+    snips = re.findall(r"class=['\"]result-snippet['\"][^>]*>([\s\S]*?)</td>", html)
+    for i, (href, title) in enumerate(links):
+        url = _unwrap(href)
+        if url:
+            out.append({'title': _plain(title)[:140], 'url': url, 'snippet': _plain(snips[i] if i < len(snips) else '')[:300]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _wiki(q, n):
+    j = json.loads(_http('https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=%d&srsearch=%s' % (n, urllib.parse.quote(q))))
+    return [{'title': x['title'], 'url': 'https://en.wikipedia.org/wiki/' + urllib.parse.quote(x['title'].replace(' ', '_')),
+             'snippet': _plain(x.get('snippet', ''))[:300]} for x in (j.get('query', {}).get('search') or [])][:n]
+
+
+def search(query, n=8):
+    """{'ok', 'results': [{title, url, snippet}], 'source', 'error'}. Tries DuckDuckGo, its lite page, then Wikipedia."""
+    q = re.sub(r'\s+', ' ', str(query or '')).strip()[:300]
+    if not q:
+        return {'ok': False, 'results': [], 'source': '', 'error': 'No search text.'}
+    n = max(1, min(int(n or 8), 15))
+    tries = (
+        ('DuckDuckGo', lambda: _parse_ddg_html(_http('https://html.duckduckgo.com/html/', ('q=' + urllib.parse.quote_plus(q)).encode()), n)),
+        ('DuckDuckGo', lambda: _parse_ddg_lite(_http('https://lite.duckduckgo.com/lite/', ('q=' + urllib.parse.quote_plus(q)).encode()), n)),
+        ('Wikipedia', lambda: _wiki(q, n)),
+    )
+    for name, go in tries:
+        try:
+            res = go()
+        except Exception:
+            res = []
+        if res:
+            return {'ok': True, 'results': res, 'source': name, 'error': None}
+    return {'ok': False, 'results': [], 'source': '', 'error': 'No results. The search service may be blocking this server right now; try different words, or open a known page with web.read(url).'}
+
+
 def main():
-    url = sys.argv[1] if len(sys.argv) > 1 else ''
+    args = sys.argv[1:]
     lock_network()
     try:
-        out = fetch(url)
+        if args and args[0] == '--search':
+            out = search(args[1] if len(args) > 1 else '', args[2] if len(args) > 2 else 8)
+        else:
+            out = fetch(args[0] if args else '', args[1] if len(args) > 1 else None)
     except Exception:
-        out = {'fetched': False, 'error': 'Could not open that page.'}
+        out = {'fetched': False, 'ok': False, 'error': 'Could not open that page.'}
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
 
 
