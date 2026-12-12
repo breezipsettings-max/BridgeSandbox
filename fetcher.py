@@ -320,11 +320,13 @@ def fetch(url, max_chars=None):
 
 
 # ---------------------------------------------------------------- web search
-def _http(url, data=None, timeout=TIMEOUT, accept=None):
+def _http(url, data=None, timeout=TIMEOUT, accept=None, ua=None):
     """Plain text of one address (search and JSON data). Same public-address rules as everything else here."""
     h = dict(HEADERS)
     if accept:
         h['Accept'] = accept
+    if ua:
+        h['User-Agent'] = ua
     if data:
         h['Content-Type'] = 'application/x-www-form-urlencoded'
     resp = urllib.request.build_opener(Redir).open(urllib.request.Request(url, data=data, headers=h), timeout=timeout)
@@ -398,25 +400,121 @@ def _wiki(q, n):
              'snippet': _plain(x.get('snippet', ''))[:300]} for x in (j.get('query', {}).get('search') or [])][:n]
 
 
+def _b64url(u):
+    import base64
+    u = u[2:] if u.startswith('a1') else u
+    try:
+        return base64.urlsafe_b64decode(u + '=' * (-len(u) % 4)).decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
+def _unwrap_any(href):
+    """Search engines wrap result addresses (DuckDuckGo uddg=, Bing u=a1<base64> or url=): return the real address."""
+    href = (href or '').replace('&amp;', '&').strip()
+    if re.match(r'https?://(www\.)?bing\.com/ck/a', href):
+        m = re.search(r'[?&]u=([^&]+)', href)
+        href = _b64url(urllib.parse.unquote(m.group(1))) if m else ''
+    m = re.match(r'https?://(www\.)?bing\.com/news/apiclick\.aspx', href)
+    if m:
+        m2 = re.search(r'[?&]url=([^&]+)', href)
+        href = urllib.parse.unquote(m2.group(1)) if m2 else ''
+    href = _unwrap(href) if href else ''
+    return href if re.match(r'https?://', href) and 'bing.com/search' not in href else ''
+
+
+def _parse_bing(html, n):
+    out = []
+    for blk in re.findall(r'<li class="b_algo"[\s\S]*?</li>', html):
+        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', blk)
+        if not m:
+            continue
+        url = _unwrap_any(m.group(1))
+        sn = re.search(r'<p[^>]*>([\s\S]*?)</p>', blk)
+        if url:
+            out.append({'title': _plain(m.group(2))[:140], 'url': url, 'snippet': _plain(sn.group(1) if sn else '')[:300]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _parse_mojeek(html, n):
+    out = []
+    for blk in re.findall(r'<li[^>]*>[\s\S]*?</li>', html):
+        m = re.search(r'<a[^>]*class="title"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', blk) or \
+            (lambda x: (x and (x.group(1), x.group(2))) or None)(re.search(r'<a[^>]*href="([^"]+)"[^>]*class="title"[^>]*>([\s\S]*?)</a>', blk))
+        if not m:
+            continue
+        href, title = (m.group(1), m.group(2)) if hasattr(m, 'group') else m
+        sn = re.search(r'<p class="s"[^>]*>([\s\S]*?)</p>', blk)
+        if re.match(r'https?://', href):
+            out.append({'title': _plain(title)[:140], 'url': href, 'snippet': _plain(sn.group(1) if sn else '')[:300]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _parse_rss(xml, n):
+    out = []
+    for it in re.findall(r'<item>[\s\S]*?</item>', xml):
+        t = re.search(r'<title>([\s\S]*?)</title>', it)
+        l = re.search(r'<link>([\s\S]*?)</link>', it)
+        d = re.search(r'<description>([\s\S]*?)</description>', it)
+        if not (t and l):
+            continue
+        url = _unwrap_any(re.sub(r'<!\[CDATA\[|\]\]>', '', l.group(1)).strip())
+        if not url and 'news.google.com' in l.group(1):
+            url = l.group(1).strip()
+        title = _plain(re.sub(r'<!\[CDATA\[|\]\]>', '', t.group(1)))
+        sn = _plain(_plain(re.sub(r'<!\[CDATA\[|\]\]>', '', d.group(1))) if d else '')
+        if url:
+            out.append({'title': title[:140], 'url': url, 'snippet': sn[:300]})
+        if len(out) >= n:
+            break
+    return out
+
+
+NEWSY = re.compile(r'\b(news|latest|leak|leaks|leaked|rumou?rs?|today|update|updates|released?|announce\w*|breaking|this week)\b', re.I)
+
+
 def search(query, n=8):
-    """{'ok', 'results': [{title, url, snippet}], 'source', 'error'}. Tries DuckDuckGo, its lite page, then Wikipedia."""
+    """{'ok', 'results': [{title, url, snippet}], 'source', 'error'}. Tries DuckDuckGo, Bing, Mojeek, news feeds, then Wikipedia;
+    when all fail, the error says what each one answered, so the owner can see why."""
     q = re.sub(r'\s+', ' ', str(query or '')).strip()[:300]
     if not q:
         return {'ok': False, 'results': [], 'source': '', 'error': 'No search text.'}
     n = max(1, min(int(n or 8), 15))
-    tries = (
-        ('DuckDuckGo', lambda: _parse_ddg_html(_http('https://html.duckduckgo.com/html/', ('q=' + urllib.parse.quote_plus(q)).encode()), n)),
-        ('DuckDuckGo', lambda: _parse_ddg_lite(_http('https://lite.duckduckgo.com/lite/', ('q=' + urllib.parse.quote_plus(q)).encode()), n)),
-        ('Wikipedia', lambda: _wiki(q, n)),
-    )
+    qq = urllib.parse.quote_plus(q)
+    ddg = [
+        ('DuckDuckGo', lambda: _parse_ddg_html(_http('https://html.duckduckgo.com/html/', ('q=' + qq).encode()), n)),
+        ('DuckDuckGo lite', lambda: _parse_ddg_lite(_http('https://lite.duckduckgo.com/lite/', ('q=' + qq).encode()), n)),
+    ]
+    web = [
+        ('Bing', lambda: _parse_bing(_http('https://www.bing.com/search?setlang=en&q=' + qq), n)),
+        ('Mojeek', lambda: _parse_mojeek(_http('https://www.mojeek.com/search?q=' + qq), n)),
+    ]
+    news = [
+        ('Bing News', lambda: _parse_rss(_http('https://www.bing.com/news/search?format=rss&q=' + qq, accept='application/rss+xml,text/xml,*/*;q=0.5'), n)),
+        ('Google News', lambda: _parse_rss(_http('https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q=' + qq, accept='application/rss+xml,text/xml,*/*;q=0.5'), n)),
+    ]
+    wiki = [('Wikipedia', lambda: _wiki(q, n))]
+    tries = (news + ddg + web + wiki) if NEWSY.search(q) else (ddg + web + news + wiki)
+    errs = []
     for name, go in tries:
         try:
             res = go()
-        except Exception:
+            if not res:
+                errs.append(name + ': no results')
+        except urllib.error.HTTPError as e:
             res = []
+            errs.append('%s: HTTP %d' % (name, e.code))
+        except Exception as e:
+            res = []
+            r = getattr(e, 'reason', e)
+            errs.append('%s: %s' % (name, str(r)[:60] or type(e).__name__))
         if res:
             return {'ok': True, 'results': res, 'source': name, 'error': None}
-    return {'ok': False, 'results': [], 'source': '', 'error': 'No results. The search service may be blocking this server right now; try different words, or open a known page with web.read(url).'}
+    return {'ok': False, 'results': [], 'source': '', 'error': 'No results. Every search service failed (' + '; '.join(errs)[:400] + '). Try different words, or open a known page with web.read(url).'}
 
 
 def main():
