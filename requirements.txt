@@ -1,0 +1,11 @@
+flask
+gunicorn
+python-docx
+openpyxl
+python-pptx
+reportlab
+matplotlib
+pandas
+numpy
+pillow
+requests
