@@ -1,13 +1,18 @@
 """Python sandbox service for the chat site.
 
 It holds NO AI keys and NO Discord token. Its only secret is SANDBOX_KEY, the shared password the main site sends.
-POST /run   {code}  ->  {ok, stdout, stderr, exit, timedOut, blocked, ms, files[{name,size,b64}]}
-POST /open  {url}   ->  {ok, fetched, url, title, text, links[{text,url}], truncated, error}   (reads one public web page)
-GET  /ping          ->  ok   (the main site uses this to wake the service up; do NOT point cron-job at it)
+POST /run    {code, stdin?, inputs?[{name,b64}]} -> {ok, stdout, stderr, exit, timedOut, blocked, truncated, ms, files[{name,size,b64}]}
+             (inputs are placed in the folder in/ ; the program saves downloads in out/)
+POST /open   {url, max?}  -> {ok, fetched, url, title, text, links[{text,url}], truncated, error}   (reads one public web page, PDF or text)
+POST /search {q, n?}      -> {ok, results[{title,url,snippet}], source, error}                        (searches the web)
+GET  /info                -> {ok, python, libs{name: version}, limits, helpers}    (needs the key; the site tells the AI what is installed)
+GET  /ping                -> ok   (the main site uses this to wake the service up; do NOT point cron-job at it)
+Start command (Render):  gunicorn index:app --workers 1 --threads 6 --timeout 120     (ONE worker: the job gate below lives in memory)
 """
 import ast
 import base64
 import hmac
+import json
 import os
 import re
 import shutil
@@ -17,47 +22,33 @@ import sys
 import tempfile
 import threading
 import time
+from importlib import metadata as _md
 
 from flask import Flask, jsonify, request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-
-
-def find_file(name):
-    """Path of a file next to index.py, found even if GitHub or Windows capitalised it (Runner.py, Fetcher.py)."""
-    exact = os.path.join(HERE, name)
-    if os.path.exists(exact):
-        return exact
-    try:
-        for f in os.listdir(HERE):
-            if f.lower() == name.lower():
-                return os.path.join(HERE, f)
-    except OSError:
-        pass
-    return exact
-
-
-RUNNER = find_file('runner.py')
-FETCHER = find_file('fetcher.py')
-fetcher = None
-try:                              # only used for its address check; the page itself is read in a separate process
-    import importlib.util
-    _spec = importlib.util.spec_from_file_location('fetcher_mod', FETCHER)
-    fetcher = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(fetcher)
-except Exception:                 # a missing fetcher.py must not take the whole service down
+try:
+    import fetcher            # only used for its address check; the page itself is read in a separate process
+except Exception:             # a missing fetcher.py must not take the whole service down
     fetcher = None
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 120 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024    # code plus up to a few input files (base64)
 
 KEY = os.environ.get('SANDBOX_KEY', '')
-WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '25')), 40))   # seconds one job may run
+WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '30')), 45))   # seconds one job may run
 MAX_CODE = 40000
 MAX_TEXT = 20000                       # characters of output kept
 MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
+MAX_INPUTS, MAX_INPUT_BYTES = 6, 4 * 1024 * 1024      # files the user attached, placed in in/
+MAX_STDIN = 20000
+LIB_NAMES = ['numpy', 'pandas', 'scipy', 'scikit-learn', 'sympy', 'networkx', 'matplotlib', 'seaborn', 'pillow', 'python-docx', 'openpyxl',
+             'xlsxwriter', 'python-pptx', 'reportlab', 'pypdf', 'requests', 'beautifulsoup4', 'lxml', 'markdown', 'pyyaml', 'tabulate',
+             'qrcode', 'python-dateutil', 'pytz']
+RUNNER = os.path.join(HERE, 'runner.py')
+FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
 for _f in (RUNNER, FETCHER):           # a file that was not committed to the repo is the most common deploy mistake
     if not os.path.exists(_f):
@@ -67,7 +58,8 @@ fgate = threading.Semaphore(2)         # up to two page reads at a time
 # ---- what code is not allowed to do (best effort, checked before anything runs) ----
 DENY_MODULES = {'subprocess', 'ctypes', 'multiprocessing', 'pty', 'socket', 'socketserver', 'selectors', 'signal', 'resource',
                 'importlib', 'runpy', 'code', 'codeop', 'pickle', 'marshal', 'shelve', 'pdb', 'gc', 'inspect', 'builtins',
-                'posix', 'nt', 'fcntl', 'mmap', 'ssl', 'ftplib', 'smtplib', 'telnetlib', 'imaplib', 'poplib', 'xmlrpc', 'webbrowser'}
+                'posix', 'nt', 'fcntl', 'mmap', 'ssl', 'ftplib', 'smtplib', 'telnetlib', 'imaplib', 'poplib', 'xmlrpc', 'webbrowser',
+                'index', 'fetcher', 'runner', 'flask', 'werkzeug', 'gunicorn'}   # the last row: the service's own files
 DENY_NAMES = {'eval', 'exec', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'breakpoint',
               'exit_all', '__builtins__', '__loader__', '__spec__'}
 DENY_ATTRS = {'system', 'popen', 'fork', 'forkpty', 'kill', 'killpg', 'execv', 'execve', 'execl', 'execle', 'execlp', 'execlpe',
@@ -136,19 +128,51 @@ def fetch_limits():
 
 
 def read_text(path):
+    """(text, cut): the start and the END of a file (the end holds the traceback), at most MAX_TEXT characters."""
     try:
+        size = os.path.getsize(path)
         with open(path, 'rb') as f:
-            return f.read(MAX_TEXT * 4).decode('utf-8', 'replace')[:MAX_TEXT]
+            head = f.read(MAX_TEXT * 4).decode('utf-8', 'replace')
+            if len(head) <= MAX_TEXT and size <= MAX_TEXT * 4:
+                return head, False
+            keep_h = int(MAX_TEXT * 0.6)
+            f.seek(max(0, size - MAX_TEXT * 2))
+            tail = f.read().decode('utf-8', 'replace')[-int(MAX_TEXT * 0.4):]
+        return head[:keep_h] + '\n...[output shortened: the middle was left out]...\n' + tail, True
     except OSError:
-        return ''
+        return '', False
 
 
-def run_job(code):
+def clean_inputs(inputs):
+    out, total = [], 0
+    for it in (inputs if isinstance(inputs, list) else [])[:MAX_INPUTS]:
+        if not isinstance(it, dict):
+            continue
+        name = re.sub(r'[^\w.\- ]', '_', os.path.basename(str(it.get('name') or 'file')))[:80].strip('. ') or 'file'
+        try:
+            data = base64.b64decode(str(it.get('b64') or ''), validate=False)
+        except Exception:
+            continue
+        total += len(data)
+        if total > MAX_INPUT_BYTES:
+            break
+        out.append((name, data))
+    return out
+
+
+def run_job(code, stdin_text='', inputs=None):
     work = tempfile.mkdtemp(prefix='job-')
     t0 = time.time()
     try:
         out_dir = os.path.join(work, 'out')
         os.makedirs(out_dir)
+        in_dir = os.path.join(work, 'in')
+        os.makedirs(in_dir)
+        for nm, data in clean_inputs(inputs):
+            with open(os.path.join(in_dir, nm), 'wb') as f:
+                f.write(data)
+        with open(os.path.join(work, '.stdin'), 'w', encoding='utf-8') as f:
+            f.write(stdin_text[:MAX_STDIN])
         with open(os.path.join(work, 'main.py'), 'w', encoding='utf-8') as f:
             f.write(code)
         env = {
@@ -159,8 +183,8 @@ def run_job(code):
         }
         so, se = os.path.join(work, '.stdout'), os.path.join(work, '.stderr')
         timed_out = False
-        with open(so, 'wb') as fo, open(se, 'wb') as fe:
-            p = subprocess.Popen([sys.executable, '-I', RUNNER, 'main.py'], cwd=work, env=env, stdin=subprocess.DEVNULL,
+        with open(so, 'wb') as fo, open(se, 'wb') as fe, open(os.path.join(work, '.stdin'), 'rb') as fi:
+            p = subprocess.Popen([sys.executable, '-I', RUNNER, 'main.py'], cwd=work, env=env, stdin=fi,
                                  stdout=fo, stderr=fe, preexec_fn=limits, start_new_session=True)
             try:
                 p.wait(timeout=WALL)
@@ -186,20 +210,22 @@ def run_job(code):
             total += len(data)
             files.append({'name': re.sub(r'[^\w.\- ]', '_', entry.name)[:80] or 'file', 'size': len(data),
                           'b64': base64.b64encode(data).decode()})
-        return {'ok': True, 'stdout': read_text(so), 'stderr': read_text(se), 'exit': p.returncode, 'timedOut': timed_out,
+        out_text, cut1 = read_text(so)
+        err_text, cut2 = read_text(se)
+        return {'ok': True, 'stdout': out_text, 'stderr': err_text, 'exit': p.returncode, 'timedOut': timed_out, 'truncated': cut1 or cut2,
                 'ms': int((time.time() - t0) * 1000), 'files': files}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def read_page(url):
-    """Reads one page in a separate, limited process (fetcher.py) and returns its JSON answer."""
-    import json
+def run_fetcher(args, label):
+    """Runs fetcher.py in a separate, limited process (a page read or a search) and returns its JSON answer."""
     work = tempfile.mkdtemp(prefix='page-')
     t0 = time.time()
+    ms = lambda: int((time.time() - t0) * 1000)
     try:
         env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': work, 'TMPDIR': work, 'LANG': 'C.UTF-8', 'PYTHONIOENCODING': 'utf-8'}
-        p = subprocess.Popen([sys.executable, '-I', FETCHER, url], cwd=work, env=env, stdin=subprocess.DEVNULL,
+        p = subprocess.Popen([sys.executable, '-I', FETCHER] + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=fetch_limits, start_new_session=True)
         try:
             out, _ = p.communicate(timeout=25)
@@ -209,18 +235,49 @@ def read_page(url):
             except OSError:
                 pass
             p.communicate()
-            return {'ok': True, 'fetched': False, 'url': url, 'error': 'The page took too long to open.', 'ms': int((time.time() - t0) * 1000)}
+            return {'ok': True, 'fetched': False, 'error': 'The %s took too long.' % label, 'ms': ms()}
         try:
             data = json.loads(out.decode('utf-8', 'replace')[:300000])
             if not isinstance(data, dict):
                 raise ValueError
         except ValueError:
-            return {'ok': True, 'fetched': False, 'url': url, 'error': 'Could not read that page.', 'ms': int((time.time() - t0) * 1000)}
+            return {'ok': True, 'fetched': False, 'error': 'Could not read that %s.' % label, 'ms': ms()}
         data['ok'] = True
-        data['ms'] = int((time.time() - t0) * 1000)
+        data['ms'] = ms()
         return data
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def read_page(url, max_chars=None):
+    args = [url] + ([str(max_chars)] if max_chars else [])
+    return run_fetcher(args, 'page')
+
+
+_search_cache = {}      # (words, n) -> (time, answer): the same search twice in ten minutes does not go out again
+
+
+def web_search(q, n):
+    key = (q.lower(), n)
+    hit = _search_cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    data = run_fetcher(['--search', q, str(n)], 'search')
+    if data.get('results'):
+        if len(_search_cache) > 100:
+            _search_cache.clear()
+        _search_cache[key] = (time.time(), data)
+    return data
+
+
+def lib_versions():
+    out = {}
+    for n in LIB_NAMES:
+        try:
+            out[n] = _md.version(n)
+        except Exception:
+            pass
+    return out
 
 
 def authed():
@@ -243,7 +300,8 @@ def run():
         return jsonify(ok=False, error='SANDBOX_KEY is not set on this service.'), 503
     if not authed():
         return jsonify(ok=False, error='Wrong key.'), 401
-    code = (request.get_json(silent=True) or {}).get('code')
+    body = request.get_json(silent=True) or {}
+    code, stdin_text = body.get('code'), body.get('stdin') or ''
     if not isinstance(code, str) or not code.strip():
         return jsonify(ok=False, error='No code.'), 400
     if len(code) > MAX_CODE:
@@ -252,11 +310,11 @@ def run():
         return jsonify(ok=False, error='runner.py is missing from the sandbox repo (it must sit next to index.py).'), 503
     why = check(code)
     if why:
-        return jsonify(ok=True, blocked=why, stdout='', stderr='', exit=None, timedOut=False, ms=0, files=[])
+        return jsonify(ok=True, blocked=why, stdout='', stderr='', exit=None, timedOut=False, truncated=False, ms=0, files=[])
     if not gate.acquire(timeout=20):
         return jsonify(ok=False, error='The sandbox is busy. Try again in a moment.'), 429
     try:
-        return jsonify(run_job(code))
+        return jsonify(run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs')))
     except Exception:  # never leak details
         app.logger.exception('job failed')
         return jsonify(ok=False, error='The sandbox could not run that.'), 500
@@ -272,21 +330,64 @@ def open_page():
         return jsonify(ok=False, error='Wrong key.'), 401
     if fetcher is None or not os.path.exists(FETCHER):
         return jsonify(ok=False, error='fetcher.py is missing from the sandbox repo.'), 503
-    url = (request.get_json(silent=True) or {}).get('url')
+    body = request.get_json(silent=True) or {}
+    url = body.get('url')
     if not isinstance(url, str) or not url.strip():
         return jsonify(ok=False, error='No address.'), 400
+    try:
+        max_chars = int(body.get('max') or 0) or None
+    except (TypeError, ValueError):
+        max_chars = None
     good, why = fetcher.check_url(url)
     if not good:   # a normal answer for the AI, not a service error
         return jsonify(ok=True, fetched=False, url=url[:300], error=why)
     if not fgate.acquire(timeout=10):
         return jsonify(ok=False, error='The sandbox is busy. Try again in a moment.'), 429
     try:
-        return jsonify(read_page(url.strip()))
+        return jsonify(read_page(url.strip(), max_chars))
     except Exception:
         app.logger.exception('page read failed')
         return jsonify(ok=False, error='The sandbox could not open that page.'), 500
     finally:
         fgate.release()
+
+
+@app.post('/search')
+def search_route():
+    if not KEY:
+        return jsonify(ok=False, error='SANDBOX_KEY is not set on this service.'), 503
+    if not authed():
+        return jsonify(ok=False, error='Wrong key.'), 401
+    if not os.path.exists(FETCHER):
+        return jsonify(ok=False, error='fetcher.py is missing from the sandbox repo.'), 503
+    body = request.get_json(silent=True) or {}
+    q = body.get('q')
+    if not isinstance(q, str) or not q.strip():
+        return jsonify(ok=False, error='No search text.'), 400
+    try:
+        n = max(1, min(int(body.get('n') or 8), 15))
+    except (TypeError, ValueError):
+        n = 8
+    if not fgate.acquire(timeout=10):
+        return jsonify(ok=False, error='The sandbox is busy. Try again in a moment.'), 429
+    try:
+        return jsonify(web_search(q.strip()[:300], n))
+    except Exception:
+        app.logger.exception('search failed')
+        return jsonify(ok=False, error='The sandbox could not search.'), 500
+    finally:
+        fgate.release()
+
+
+@app.get('/info')
+def info():
+    if not KEY:
+        return jsonify(ok=False, error='SANDBOX_KEY is not set on this service.'), 503
+    if not authed():
+        return jsonify(ok=False, error='Wrong key.'), 401
+    return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(),
+                   limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS},
+                   helpers=['web.search', 'web.read', 'web.text', 'web.research', 'web.json', 'web.save', 'web.show'])
 
 
 if __name__ == '__main__':
