@@ -83,6 +83,9 @@ def main():
         while tb and not tb.tb_frame.f_code.co_filename.endswith(path):
             tb = tb.tb_next
         traceback.print_exception(type(e), e, tb if not isinstance(e, SyntaxError) else None)
+        if isinstance(e, EOFError):
+            print('\nNote: this sandbox has no keyboard, so input() has nothing to read. '
+                  'Use fixed values in the code instead of input().', file=sys.stderr)
         sys.exit(1)
 
 
