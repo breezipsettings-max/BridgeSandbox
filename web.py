@@ -1,7 +1,7 @@
 """Web helpers for programs that run in the sandbox.      import web
 
     web.search("text", n=8)          list of {title, url, snippet}     (DuckDuckGo; Wikipedia if that finds nothing)
-    web.read(url, max_chars=6000)    {fetched, title, text, links, error}   one public page: HTML, text, JSON or PDF
+    web.read(url, max_chars=6000)    {fetched, title, text, links, error}   one public page: HTML, text, JSON or PDF (print(page) shows the text; links are only counted)
     web.text(url, max_chars=6000)    just the page text (or a short error message)
     web.research("question", pages=3, chars=2500)   search, then read the top pages in parallel; prints and returns the sources
     web.json(url)                    data from a public JSON API (python dict / list)
@@ -29,8 +29,25 @@ def search(query, n=8):
     return r.get('results', [])
 
 
+class Page(dict):
+    """What web.read() returns: still a normal dict (page['text'], page['links'], page['title']...), but print(page) shows the
+    text in readable lines and only COUNTS the links, so a program that prints the whole result does not flood its own output."""
+    def __str__(self):
+        links = self.get('links') or []
+        head = '[page] %s | status %s | %s' % (self.get('title') or '(no title)', self.get('status', '?'), self.get('url', ''))
+        if not self.get('fetched'):
+            return head + '\n[could not read: %s]' % self.get('error')
+        return head + '\n\n' + str(self.get('text') or '') + ('\n\n[%d links on this page: use page["links"] to see them]' % len(links) if links else '')
+
+    def __repr__(self):
+        d = dict(self)
+        links = d.pop('links', None) or []
+        r = dict.__repr__(d)
+        return r[:-1] + (", 'links': <%d links>}" % len(links) if links else '}')
+
+
 def read(url, max_chars=6000):
-    return _f.fetch(url, max_chars)
+    return Page(_f.fetch(url, max_chars))
 
 
 def text(url, max_chars=6000):
