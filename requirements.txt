@@ -6,28 +6,61 @@ gunicorn>=23.0
 python-docx>=1.1
 openpyxl>=3.1
 xlsxwriter>=3.2
+xlrd>=2.0
 python-pptx>=1.0
 reportlab>=4.2
+fpdf2>=2.8
 pypdf>=5.0
+pdfplumber>=0.11
+pymupdf>=1.24
 
 # Data, maths and charts
 numpy>=2.0
 pandas>=2.2
 scipy>=1.14
 scikit-learn>=1.5
+statsmodels>=0.14.4
 sympy>=1.13
+mpmath>=1.3
 networkx>=3.3
 matplotlib>=3.9
 seaborn>=0.13
+plotly>=5.24
+numexpr>=2.10.1
+joblib>=1.4
+pyarrow>=17.0
+shapely>=2.0.6
+
+# Images
 pillow>=10.4
+scikit-image>=0.24
+opencv-python-headless>=4.10
+imageio>=2.35
+wordcloud>=1.9.4
+qrcode[pil]>=8.0
 
 # Web and text
 requests>=2.32
 beautifulsoup4>=4.12
 lxml>=5.3
+html5lib>=1.1
 markdown>=3.7
+jinja2>=3.1
 pyyaml>=6.0
 tabulate>=0.9
+chardet>=5.2
+rapidfuzz>=3.9
+regex>=2024.7.24
+unidecode>=1.3
+python-slugify>=8.0
+emoji>=2.12
+humanize>=4.10
+faker>=28.0
+tqdm>=4.66
+sortedcontainers>=2.4
+more-itertools>=10.4
 python-dateutil>=2.9
 pytz>=2024.2
-qrcode[pil]>=8.0
+
+# Left out on purpose: torch, tensorflow, spacy, xgboost, lightgbm (too big for a 512 MB machine), and tesseract, ffmpeg, LibreOffice (they are programs, not Python packages).
+# If a deploy fails on one package, delete that one line and deploy again: the site only tells the AI about libraries that are really installed.
