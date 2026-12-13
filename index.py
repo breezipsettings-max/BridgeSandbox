@@ -8,7 +8,7 @@ POST /open   {url, max?}  -> {ok, fetched, url, title, text, links[{text,url}], 
 POST /search {q, n?}      -> {ok, results[{title,url,snippet}], source, error}                        (searches the web)
 GET  /info                -> {ok, python, libs{name: version}, more[import names], limits, helpers}    (needs the key; the site tells the AI what is installed)
 GET  /ping                -> ok   (the main site uses this to wake the service up; do NOT point cron-job at it)
-Start command (Render):  gunicorn index:app --workers 1 --threads 6 --timeout 120     (ONE worker: the job gate below lives in memory)
+Start command (Render):  gunicorn index:app --workers 1 --threads 6 --timeout 900     (ONE worker: the job gate below lives in memory)
 """
 import ast
 import base64
@@ -25,7 +25,7 @@ import threading
 import time
 from importlib import metadata as _md
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -39,7 +39,7 @@ app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024    # code plus up to a few input files (base64)
 
 KEY = os.environ.get('SANDBOX_KEY', '')
-WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '30')), 45))   # seconds one job may run
+WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '600')), 900))   # seconds one job may run (default 10 minutes; set SANDBOX_SECONDS on Render to change it, max 900)
 MAX_CODE = 40000
 MAX_TEXT = 20000                       # characters of output kept
 MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
@@ -258,7 +258,7 @@ def ws_save(path, attached, made):
     os.utime(path, None)
 
 
-def run_job(code, stdin_text='', inputs=None, wsid=None):
+def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None):
     work = tempfile.mkdtemp(prefix='job-')
     t0 = time.time()
     try:
@@ -293,15 +293,21 @@ def run_job(code, stdin_text='', inputs=None, wsid=None):
         with open(so, 'wb') as fo, open(se, 'wb') as fe, open(os.path.join(work, '.stdin'), 'rb') as fi:
             p = subprocess.Popen([sys.executable, '-I', RUNNER, 'main.py'], cwd=work, env=env, stdin=fi,
                                  stdout=fo, stderr=fe, preexec_fn=limits, start_new_session=True)
-            try:
-                p.wait(timeout=WALL)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+            end_at = time.time() + WALL
+            while True:                                     # wait in 1-second steps so a cancelled run (the page stopped waiting) is ended at once
                 try:
-                    os.killpg(p.pid, 9)
-                except OSError:
-                    pass
-                p.wait()
+                    p.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    stop = bool(cancel is not None and cancel.is_set())
+                    if stop or time.time() >= end_at:
+                        timed_out = not stop
+                        try:
+                            os.killpg(p.pid, 9)
+                        except OSError:
+                            pass
+                        p.wait()
+                        break
         files, total, made = [], 0, []
         for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
             if len(files) >= MAX_FILES:
@@ -443,13 +449,34 @@ def run():
         return jsonify(ok=True, blocked=why, stdout='', stderr='', exit=None, timedOut=False, truncated=False, ms=0, files=[])
     if not gate.acquire(timeout=20):
         return jsonify(ok=False, error='The sandbox is busy. Try again in a moment.'), 429
-    try:
-        return jsonify(run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs'), body.get('ws')))
-    except Exception:  # never leak details
-        app.logger.exception('job failed')
-        return jsonify(ok=False, error='The sandbox could not run that.'), 500
-    finally:
-        gate.release()
+    # Long runs (up to WALL seconds): the answer is streamed. The headers go out at once and a space is sent every few seconds so no proxy or
+    # client gives up while the program works (leading spaces are harmless JSON). If the caller hangs up, the program is stopped.
+    cancel, box = threading.Event(), {}
+
+    def work():
+        try:
+            box['r'] = run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs'), body.get('ws'), cancel)
+        except Exception:  # never leak details
+            app.logger.exception('job failed')
+            box['r'] = {'ok': False, 'error': 'The sandbox could not run that.'}
+        finally:
+            gate.release()
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+
+    def gen():
+        try:
+            while t.is_alive():
+                t.join(5)
+                if t.is_alive():
+                    yield b' '
+            yield json.dumps(box.get('r') or {'ok': False, 'error': 'The sandbox could not run that.'}).encode('utf-8')
+        finally:
+            if t.is_alive():
+                cancel.set()
+
+    return Response(gen(), mimetype='application/json', headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
 
 @app.post('/open')
