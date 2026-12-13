@@ -6,7 +6,7 @@ POST /run    {code, stdin?, inputs?[{name,b64}], ws?} -> {ok, stdout, stderr, ex
               ws = an unguessable id of the chat: files from earlier runs of the same chat (saved in out/ or attached) come back in in/ for about an hour)
 POST /open   {url, max?}  -> {ok, fetched, url, title, text, links[{text,url}], truncated, error}   (reads one public web page, PDF or text)
 POST /search {q, n?}      -> {ok, results[{title,url,snippet}], source, error}                        (searches the web)
-GET  /info                -> {ok, python, libs{name: version}, limits, helpers}    (needs the key; the site tells the AI what is installed)
+GET  /info                -> {ok, python, libs{name: version}, more[import names], limits, helpers}    (needs the key; the site tells the AI what is installed)
 GET  /ping                -> ok   (the main site uses this to wake the service up; do NOT point cron-job at it)
 Start command (Render):  gunicorn index:app --workers 1 --threads 6 --timeout 120     (ONE worker: the job gate below lives in memory)
 """
@@ -50,6 +50,16 @@ LIB_NAMES = ['numpy', 'pandas', 'scipy', 'scikit-learn', 'statsmodels', 'sympy',
              'reportlab', 'fpdf2', 'pypdf', 'pdfplumber', 'pymupdf', 'requests', 'beautifulsoup4', 'lxml', 'html5lib', 'markdown', 'pyyaml',
              'tabulate', 'qrcode', 'python-dateutil', 'pytz', 'rapidfuzz', 'regex', 'unidecode', 'python-slugify', 'faker', 'humanize', 'shapely',
              'pyarrow', 'numexpr', 'joblib', 'tqdm', 'mpmath', 'sortedcontainers', 'more-itertools', 'jinja2', 'chardet', 'emoji']
+EXTRA_LIBS = {'httpx': 'httpx', 'tenacity': 'tenacity', 'pydantic': 'pydantic', 'attrs': 'attr', 'boltons': 'boltons', 'toolz': 'toolz',
+              'rich': 'rich', 'prettytable': 'prettytable', 'tomli-w': 'tomli_w', 'markdownify': 'markdownify', 'html2text': 'html2text',
+              'cssselect': 'cssselect', 'ftfy': 'ftfy', 'langdetect': 'langdetect', 'textdistance': 'textdistance', 'jellyfish': 'jellyfish',
+              'num2words': 'num2words', 'inflect': 'inflect', 'babel': 'babel', 'pycountry': 'pycountry', 'phonenumbers': 'phonenumbers',
+              'python-stdnum': 'stdnum', 'dateparser': 'dateparser', 'arrow': 'arrow', 'croniter': 'croniter', 'holidays': 'holidays',
+              'jsonschema': 'jsonschema', 'jmespath': 'jmespath', 'jsonpath-ng': 'jsonpath_ng', 'json5': 'json5', 'jsonlines': 'jsonlines',
+              'orjson': 'orjson', 'msgpack': 'msgpack', 'xmltodict': 'xmltodict', 'defusedxml': 'defusedxml', 'lark': 'lark',
+              'email-validator': 'email_validator', 'filetype': 'filetype', 'zstandard': 'zstandard', 'py7zr': 'py7zr', 'pycryptodome': 'Crypto',
+              'docx2txt': 'docx2txt', 'docxtpl': 'docxtpl', 'odfpy': 'odf', 'striprtf': 'striprtf', 'ebooklib': 'ebooklib'}
+# ^ the rest of requirements.txt: pip name -> the name to import. /info reports the ones really installed (names only) so the AI can use them
 RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
@@ -389,6 +399,17 @@ def lib_versions():
     return out
 
 
+def extra_libs():
+    out = []
+    for pip_name, mod in EXTRA_LIBS.items():
+        try:
+            _md.version(pip_name)
+            out.append(mod)
+        except Exception:
+            pass
+    return out
+
+
 def authed():
     return bool(KEY) and hmac.compare_digest(request.headers.get('X-Sandbox-Key', ''), KEY)
 
@@ -494,7 +515,7 @@ def info():
         return jsonify(ok=False, error='SANDBOX_KEY is not set on this service.'), 503
     if not authed():
         return jsonify(ok=False, error='Wrong key.'), 401
-    return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(),
+    return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(), more=extra_libs(),
                    limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS, 'workspaceMinutes': WS_TTL // 60, 'workspaceFiles': WS_MAX_FILES},
                    helpers=['web.search', 'web.read', 'web.text', 'web.research', 'web.json', 'web.save', 'web.show'])
 
