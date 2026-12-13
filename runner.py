@@ -28,7 +28,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LIBS = ('numpy, pandas, scipy, scikit-learn, statsmodels, sympy, networkx, matplotlib, seaborn, plotly, pillow, scikit-image, cv2 (opencv), imageio, wordcloud, '
         'python-docx, openpyxl, xlsxwriter, xlrd, python-pptx, reportlab, fpdf2, pypdf, pdfplumber, pymupdf (fitz), requests, beautifulsoup4, lxml, html5lib, '
         'markdown, pyyaml, tabulate, qrcode, dateutil, pytz, rapidfuzz, regex, unidecode, slugify, faker, humanize, shapely, pyarrow, numexpr, joblib, tqdm, '
-        'mpmath, sortedcontainers, more_itertools, jinja2, chardet, emoji, and the helper module web (only those marked installed on this server work)')
+        'mpmath, sortedcontainers, more_itertools, jinja2, chardet, emoji, and the helper module web (only those marked installed on this server work). '
+        'Also: httpx, tenacity, pydantic, attrs, rich, prettytable, markdownify, html2text, ftfy, langdetect, textdistance, jellyfish, num2words, inflect, babel, pycountry, '
+        'phonenumbers, stdnum, dateparser, arrow, croniter, holidays, jsonschema, jmespath, jsonpath_ng, json5, orjson, msgpack, xmltodict, defusedxml, lark, email_validator, '
+        'filetype, zstandard, py7zr, Crypto (pycryptodome), docx2txt, docxtpl, odf, striprtf, ebooklib')   # keep in step with EXTRA_LIBS in index.py
 
 
 def lock_network():
@@ -102,6 +105,7 @@ def install_guard():
     roots.discard('/')
     own = {real(os.path.join(HERE, 'web.py')), real(os.path.join(HERE, 'fetcher.py'))}     # `import web` needs these two files, nothing else of the service
     fixed = {real(p) for p in OPEN_FILES} | own
+    here = real(HERE)                                 # the service folder: only its LISTING is allowed (Python must list it to find `import web`); reading any file in it except web.py and fetcher.py stays blocked
     roots = tuple(sorted(roots))
 
     def inside(p, base):
@@ -147,7 +151,7 @@ def install_guard():
                 raise PermissionError('sandbox: that file is not available to programs')
         elif event in LISTS:
             p = path_of(args[0])
-            if p is not None and not can_read(p):
+            if p is not None and p != here and not can_read(p):
                 raise PermissionError('sandbox: that folder is not available to programs')
         elif event in WRITES:
             for i in WRITES[event]:
