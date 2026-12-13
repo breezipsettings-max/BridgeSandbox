@@ -34,6 +34,18 @@ LIBS = ('numpy, pandas, scipy, scikit-learn, statsmodels, sympy, networkx, matpl
         'filetype, zstandard, py7zr, Crypto (pycryptodome), docx2txt, docxtpl, odf, striprtf, ebooklib')   # keep in step with EXTRA_LIBS in index.py
 
 
+# Libraries that are too big for the free machine, and what to use in their place (shown after a failed import so the AI does not give up or retry)
+_NN = ('a small neural network that IS installed: sklearn.neural_network.MLPClassifier or MLPRegressor (hidden_layer_sizes=(64, 32), max_iter=500; '
+       'scale the inputs first with sklearn.preprocessing.StandardScaler), or plain numpy. Deep-learning frameworks cannot run on this server.')
+INSTEAD = {'keras': _NN, 'tensorflow': _NN, 'torch': _NN, 'torchvision': _NN, 'jax': _NN, 'flax': _NN, 'mxnet': _NN, 'transformers': _NN,
+           'xgboost': 'sklearn.ensemble.HistGradientBoostingClassifier / HistGradientBoostingRegressor (the same kind of model, installed)',
+           'lightgbm': 'sklearn.ensemble.HistGradientBoostingClassifier / HistGradientBoostingRegressor (the same kind of model, installed)',
+           'catboost': 'sklearn.ensemble.HistGradientBoostingClassifier / HistGradientBoostingRegressor (the same kind of model, installed)',
+           'spacy': 'plain regex / re, rapidfuzz, langdetect and textdistance for text work (no language models are installed)',
+           'nltk': 'plain regex / re, rapidfuzz, langdetect and textdistance for text work (no language data is installed)',
+           'textblob': 'plain regex / re, rapidfuzz, langdetect and textdistance for text work (no language data is installed)'}
+
+
 def lock_network():
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
@@ -270,7 +282,10 @@ def main():
             print('\nNote: nothing can be typed into this program, so input() has nothing to read. '
                   'Use fixed values in the code instead of input() (or ask the site for stdin text).', file=sys.stderr)
         elif isinstance(e, ModuleNotFoundError):
-            print('\nNote: module "%s" is not installed here. Installed: %s.' % (getattr(e, 'name', '?'), LIBS), file=sys.stderr)
+            missing = (getattr(e, 'name', '') or '?').split('.')[0]
+            print('\nNote: module "%s" is not installed here. Installed: %s.' % (missing, LIBS), file=sys.stderr)
+            if missing in INSTEAD:
+                print('Use this instead: %s' % INSTEAD[missing], file=sys.stderr)
         code = 1
     try:
         finish()
