@@ -25,8 +25,10 @@ HEADERS = {
 MAX_CONNECTS = 60          # most outgoing connections one job may open
 WEB_PORTS = (80, 443)      # the only ports a job may connect to
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIBS = ('numpy, pandas, scipy, scikit-learn, sympy, networkx, matplotlib, seaborn, pillow, python-docx, openpyxl, xlsxwriter, '
-        'python-pptx, reportlab, pypdf, requests, beautifulsoup4, lxml, markdown, pyyaml, tabulate, qrcode, dateutil, pytz, and the helper module web')
+LIBS = ('numpy, pandas, scipy, scikit-learn, statsmodels, sympy, networkx, matplotlib, seaborn, plotly, pillow, scikit-image, cv2 (opencv), imageio, wordcloud, '
+        'python-docx, openpyxl, xlsxwriter, xlrd, python-pptx, reportlab, fpdf2, pypdf, pdfplumber, pymupdf (fitz), requests, beautifulsoup4, lxml, html5lib, '
+        'markdown, pyyaml, tabulate, qrcode, dateutil, pytz, rapidfuzz, regex, unidecode, slugify, faker, humanize, shapely, pyarrow, numexpr, joblib, tqdm, '
+        'mpmath, sortedcontainers, more_itertools, jinja2, chardet, emoji, and the helper module web (only those marked installed on this server work)')
 
 
 def lock_network():
@@ -61,6 +63,112 @@ def lock_network():
 
     socket.socket.connect = connect
     socket.socket.connect_ex = connect_ex
+
+
+# ---- second layer of safety: an audit hook (the code check in index.py is the first layer). Once installed it cannot be removed by the program. ----
+NEVER = {'subprocess.Popen', 'os.system', 'os.exec', 'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.spawn', 'os.kill', 'os.killpg', 'os.startfile',
+         'os.chroot', 'os.setuid', 'os.setgid', 'os.setgroups', 'socket.bind', 'socket.listen', 'pty.spawn', 'webbrowser.open', 'ctypes.call_function_unsafe'}
+BAD_SYMBOLS = {'system', 'popen', 'execv', 'execve', 'execvp', 'execvpe', 'execl', 'execle', 'execlp', 'execlpe', 'fork', 'vfork', 'clone', 'posix_spawn',
+               'posix_spawnp', 'kill', 'ptrace', 'syscall', 'unshare', 'mount', 'chroot', 'setuid', 'connect', 'bind', 'listen', 'accept', 'socket',
+               'sendto', 'dlopen'}
+WRITES = {'os.mkdir': (0,), 'os.remove': (0,), 'os.rmdir': (0,), 'os.truncate': (0,), 'os.chmod': (0,), 'os.chown': (0,), 'os.utime': (0,),
+          'os.rename': (0, 1), 'os.link': (0, 1), 'os.symlink': (1,), 'os.chdir': (0,), 'shutil.copyfile': (1,), 'shutil.copymode': (1,),
+          'shutil.copystat': (1,), 'shutil.copytree': (1,), 'shutil.move': (0, 1), 'shutil.rmtree': (0,), 'shutil.unpack_archive': (1,)}
+LISTS = {'os.listdir', 'os.scandir'}
+OPEN_FILES = {'/etc/localtime', '/etc/timezone', '/etc/mime.types', '/etc/os-release', '/etc/ld.so.cache', '/etc/magic', '/dev/null', '/dev/zero',
+              '/dev/urandom', '/dev/random', '/proc/cpuinfo', '/proc/meminfo', '/proc/self/status', '/proc/self/stat', '/proc/self/cgroup', '/proc/self/maps',
+              '/sys/devices/system/cpu/online', '/sys/devices/system/cpu/possible', '/sys/devices/system/cpu/present'}
+
+
+def install_guard():
+    """Blocks, below the level of the code check: starting programs, listening on ports, native-library tricks, reading files outside the
+    program's own folder and the installed libraries, writing outside the program's own folder, and connections to private addresses."""
+    import site
+    import sysconfig
+    real = os.path.realpath
+    work = real(os.getcwd())
+    roots = set()
+    paths = sysconfig.get_paths()
+    for k in ('stdlib', 'platstdlib', 'purelib', 'platlib'):
+        if paths.get(k):
+            roots.add(real(paths[k]))
+    for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        roots.add(real(p))
+    try:
+        roots.update(real(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    roots.update(real(p) for p in ('/usr/lib', '/usr/local/lib', '/usr/share', '/lib', '/lib64', '/etc/ssl', '/etc/pki', '/etc/ca-certificates'))
+    roots.discard('/')
+    own = {real(os.path.join(HERE, 'web.py')), real(os.path.join(HERE, 'fetcher.py'))}     # `import web` needs these two files, nothing else of the service
+    fixed = {real(p) for p in OPEN_FILES} | own
+    roots = tuple(sorted(roots))
+
+    def inside(p, base):
+        return p == base or p.startswith(base.rstrip(os.sep) + os.sep)
+
+    def path_of(x):
+        if isinstance(x, int) or x is None:
+            return None                                  # a file number or the current folder: nothing to check
+        try:
+            return real(os.fsdecode(os.fspath(x)))
+        except Exception:
+            return ''                                    # unreadable name: treated as outside
+
+    def can_read(p):
+        return inside(p, work) or p in fixed or any(inside(p, r) for r in roots)
+
+    def hook(event, args):
+        if event in ('socket.bind', 'socket.listen'):
+            raise PermissionError('sandbox: programs cannot open ports')
+        if event in NEVER or event.startswith(('os.exec', 'os.spawn')):
+            raise PermissionError('sandbox: starting other programs is not allowed')
+        if event == 'socket.connect':
+            sock, addr = args[0], args[1]
+            if not isinstance(addr, tuple) or len(addr) < 2:
+                raise PermissionError('sandbox: only normal web connections are allowed')
+            try:
+                ip = ipaddress.ip_address(addr[0])
+            except ValueError:
+                raise PermissionError('sandbox: connect by address only')
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if not ip.is_global or addr[1] not in WEB_PORTS:
+                raise PermissionError('sandbox: only public web addresses on ports 80 and 443 are allowed')
+        elif event == 'open':
+            p = path_of(args[0])
+            if p is None:
+                return
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                if not inside(p, work) and p not in ('/dev/null',):
+                    raise PermissionError('sandbox: files can only be written in the program\'s own folder (use out/)')
+            elif not can_read(p):
+                raise PermissionError('sandbox: that file is not available to programs')
+        elif event in LISTS:
+            p = path_of(args[0])
+            if p is not None and not can_read(p):
+                raise PermissionError('sandbox: that folder is not available to programs')
+        elif event in WRITES:
+            for i in WRITES[event]:
+                if i < len(args):
+                    p = path_of(args[i])
+                    if p is not None and not inside(p, work):
+                        raise PermissionError('sandbox: files can only be changed in the program\'s own folder (use out/)')
+        elif event == 'sqlite3.connect':
+            p = path_of(args[0])
+            if p is not None and str(args[0]) != ':memory:' and not inside(p, work):
+                raise PermissionError('sandbox: databases can only be opened in the program\'s own folder')
+        elif event == 'ctypes.dlsym':
+            if len(args) > 1 and str(args[1]) in BAD_SYMBOLS:
+                raise PermissionError('sandbox: that native function is not allowed')
+        elif event == 'ctypes.dlopen':
+            n = args[0] if args else None
+            if isinstance(n, str) and os.path.isabs(n):
+                p = path_of(n)
+                if not any(inside(p, r) for r in roots):
+                    raise PermissionError('sandbox: that native library is not allowed')
+    sys.addaudithook(hook)
 
 
 def browser_headers():
@@ -141,6 +249,7 @@ def main():
     with open(path, encoding='utf-8') as f:
         src = f.read()
     finish = prepare_charts(src)
+    install_guard()
     code = 0
     try:
         run_source(src, path)
