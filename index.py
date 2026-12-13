@@ -1,8 +1,9 @@
 """Python sandbox service for the chat site.
 
 It holds NO AI keys and NO Discord token. Its only secret is SANDBOX_KEY, the shared password the main site sends.
-POST /run    {code, stdin?, inputs?[{name,b64}]} -> {ok, stdout, stderr, exit, timedOut, blocked, truncated, ms, files[{name,size,b64}]}
-             (inputs are placed in the folder in/ ; the program saves downloads in out/)
+POST /run    {code, stdin?, inputs?[{name,b64}], ws?} -> {ok, stdout, stderr, exit, timedOut, blocked, truncated, ms, files[{name,size,b64}], workspace[{name,size}]}
+             (inputs are placed in the folder in/ ; the program saves downloads in out/ ;
+              ws = an unguessable id of the chat: files from earlier runs of the same chat (saved in out/ or attached) come back in in/ for about an hour)
 POST /open   {url, max?}  -> {ok, fetched, url, title, text, links[{text,url}], truncated, error}   (reads one public web page, PDF or text)
 POST /search {q, n?}      -> {ok, results[{title,url,snippet}], source, error}                        (searches the web)
 GET  /info                -> {ok, python, libs{name: version}, limits, helpers}    (needs the key; the site tells the AI what is installed)
@@ -44,12 +45,20 @@ MAX_TEXT = 20000                       # characters of output kept
 MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
 MAX_INPUTS, MAX_INPUT_BYTES = 6, 4 * 1024 * 1024      # files the user attached, placed in in/
 MAX_STDIN = 20000
-LIB_NAMES = ['numpy', 'pandas', 'scipy', 'scikit-learn', 'sympy', 'networkx', 'matplotlib', 'seaborn', 'pillow', 'python-docx', 'openpyxl',
-             'xlsxwriter', 'python-pptx', 'reportlab', 'pypdf', 'requests', 'beautifulsoup4', 'lxml', 'markdown', 'pyyaml', 'tabulate',
-             'qrcode', 'python-dateutil', 'pytz']
+LIB_NAMES = ['numpy', 'pandas', 'scipy', 'scikit-learn', 'statsmodels', 'sympy', 'networkx', 'matplotlib', 'seaborn', 'plotly', 'pillow',
+             'scikit-image', 'opencv-python-headless', 'imageio', 'wordcloud', 'python-docx', 'openpyxl', 'xlsxwriter', 'xlrd', 'python-pptx',
+             'reportlab', 'fpdf2', 'pypdf', 'pdfplumber', 'pymupdf', 'requests', 'beautifulsoup4', 'lxml', 'html5lib', 'markdown', 'pyyaml',
+             'tabulate', 'qrcode', 'python-dateutil', 'pytz', 'rapidfuzz', 'regex', 'unidecode', 'python-slugify', 'faker', 'humanize', 'shapely',
+             'pyarrow', 'numexpr', 'joblib', 'tqdm', 'mpmath', 'sortedcontainers', 'more-itertools', 'jinja2', 'chardet', 'emoji']
 RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
+# ---- workspace: files a chat made (or attached) stay for about an hour, so the next program of the SAME chat finds them in in/ ----
+WS_ROOT = os.path.join(tempfile.gettempdir(), 'sbws')
+WS_TTL = 60 * 60                                       # seconds a workspace is kept after its last use
+WS_MAX_FILES, WS_MAX_BYTES = 30, 24 * 1024 * 1024      # per chat
+WS_MAX_SPACES, WS_MAX_TOTAL = 40, 200 * 1024 * 1024    # all chats together
+WS_ID = re.compile(r'^[0-9a-f]{16,64}$')
 for _f in (RUNNER, FETCHER):           # a file that was not committed to the repo is the most common deploy mistake
     if not os.path.exists(_f):
         print('[sandbox] MISSING FILE in the repo: ' + os.path.basename(_f) + ' (it must sit next to index.py)', file=sys.stderr, flush=True)
@@ -59,15 +68,22 @@ fgate = threading.Semaphore(2)         # up to two page reads at a time
 DENY_MODULES = {'subprocess', 'ctypes', 'multiprocessing', 'pty', 'socket', 'socketserver', 'selectors', 'signal', 'resource',
                 'importlib', 'runpy', 'code', 'codeop', 'pickle', 'marshal', 'shelve', 'pdb', 'gc', 'inspect', 'builtins',
                 'posix', 'nt', 'fcntl', 'mmap', 'ssl', 'ftplib', 'smtplib', 'telnetlib', 'imaplib', 'poplib', 'xmlrpc', 'webbrowser',
-                'index', 'fetcher', 'runner', 'flask', 'werkzeug', 'gunicorn'}   # the last row: the service's own files
+                'index', 'fetcher', 'runner', 'flask', 'werkzeug', 'gunicorn',
+                '_socket', '_ssl', '_posixsubprocess', '_ctypes', '_multiprocessing', '_winapi', 'cffi'}   # the last rows: the service's own files and the low-level doors under socket, ctypes and subprocess
 DENY_NAMES = {'eval', 'exec', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'breakpoint',
               'exit_all', '__builtins__', '__loader__', '__spec__'}
 DENY_ATTRS = {'system', 'popen', 'fork', 'forkpty', 'kill', 'killpg', 'execv', 'execve', 'execl', 'execle', 'execlp', 'execlpe',
               'execvp', 'execvpe', 'startfile', 'setrlimit', 'chroot', 'chmod', 'chown', 'putenv', 'unsetenv', 'modules',
-              'environ', 'environb', 'getenv', 'posix_spawn', 'posix_spawnp', 'dlopen', 'check_output', 'check_call'}
+              'environ', 'environb', 'getenv', 'posix_spawn', 'posix_spawnp', 'dlopen', 'check_output', 'check_call',
+              'ctypeslib', 'load_library', 'LoadLibrary', 'CDLL', 'PyDLL', 'cdll', 'pydll', 'WinDLL', 'Popen', 'fork_exec', 'subprocess', '_posixsubprocess'}   # the last row: loading native libraries (numpy.ctypeslib and friends)
 OK_DUNDER = {'__name__', '__main__', '__init__', '__str__', '__repr__', '__len__', '__iter__', '__next__', '__enter__', '__exit__',
              '__eq__', '__ne__', '__lt__', '__gt__', '__le__', '__ge__', '__hash__', '__doc__', '__call__', '__getitem__',
-             '__setitem__', '__contains__', '__add__', '__sub__', '__mul__', '__bool__', '__post_init__', '__slots__'}
+             '__setitem__', '__contains__', '__add__', '__sub__', '__mul__', '__bool__', '__post_init__', '__slots__',
+             # harmless operator methods (a user's own Vector or Money class) and the version string that libraries expose
+             '__truediv__', '__floordiv__', '__mod__', '__pow__', '__neg__', '__pos__', '__abs__', '__radd__', '__rsub__', '__rmul__',
+             '__rtruediv__', '__rfloordiv__', '__rmod__', '__rpow__', '__and__', '__or__', '__xor__', '__invert__', '__lshift__', '__rshift__',
+             '__matmul__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__int__', '__float__', '__index__', '__round__', '__reversed__',
+             '__delitem__', '__missing__', '__format__', '__bytes__', '__copy__', '__deepcopy__', '__version__', '__all__', '__annotations__'}
 BAD_PATH = re.compile(r'^(~|/(proc|etc|sys|root|home|var|dev|run|mnt|opt|usr|bin|sbin|boot|srv|lib|lib64)($|/))|(^|/)\.\.(/|$)')
 
 
@@ -77,6 +93,13 @@ def check(code):
         tree = ast.parse(code)
     except SyntaxError:
         return None  # let Python report the real syntax error when it runs
+    fine = set()   # getattr(obj, "name") with a plain constant name that is not private or on the list is harmless: only those calls are let through
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('getattr', 'setattr', 'delattr') and len(n.args) >= 2
+                and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str) and not n.keywords):
+            a = n.args[1].value
+            if a.isidentifier() and not a.startswith('_') and a not in DENY_ATTRS and not a.startswith(('spawn', 'create_subprocess')):
+                fine.add(id(n.func))
     for n in ast.walk(tree):
         line = getattr(n, 'lineno', 0)
         if isinstance(n, ast.Import):
@@ -88,10 +111,12 @@ def check(code):
             if root in DENY_MODULES:
                 return f'importing from {n.module} is not allowed (line {line})'
             for a in n.names:
+                if root == 'asyncio' and a.name == 'subprocess':
+                    return f'importing asyncio.subprocess is not allowed (line {line})'
                 if root == 'os' and (a.name in DENY_ATTRS or a.name.startswith(('spawn', 'exec'))):
                     return f'os.{a.name} is not allowed (line {line})'
         elif isinstance(n, ast.Name):
-            if n.id in DENY_NAMES:
+            if n.id in DENY_NAMES and id(n) not in fine:
                 return f'{n.id} is not allowed (line {line})'
             if n.id.startswith('__') and n.id not in OK_DUNDER:
                 return f'{n.id} is not allowed (line {line})'
@@ -160,7 +185,70 @@ def clean_inputs(inputs):
     return out
 
 
-def run_job(code, stdin_text='', inputs=None):
+def ws_path(wsid):
+    return os.path.join(WS_ROOT, wsid) if isinstance(wsid, str) and WS_ID.match(wsid) else None
+
+
+def ws_files(path):
+    """Regular files of a workspace: (name, full path, size, modified)."""
+    out = []
+    try:
+        for e in os.scandir(path):
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                out.append((e.name, e.path, st.st_size, st.st_mtime))
+    except OSError:
+        pass
+    return out
+
+
+def ws_reap():
+    """Forgets workspaces not used for an hour and keeps the rest within a few dozen chats and about 200 MB."""
+    try:
+        os.makedirs(WS_ROOT, mode=0o700, exist_ok=True)
+        now, spaces = time.time(), []
+        for e in os.scandir(WS_ROOT):
+            if not e.is_dir(follow_symlinks=False):
+                continue
+            mt = e.stat().st_mtime
+            if now - mt > WS_TTL:
+                shutil.rmtree(e.path, ignore_errors=True)
+                continue
+            spaces.append((mt, e.path, sum(f[2] for f in ws_files(e.path))))
+        spaces.sort()
+        total = sum(s[2] for s in spaces)
+        while spaces and (len(spaces) > WS_MAX_SPACES or total > WS_MAX_TOTAL):
+            _, p, sz = spaces.pop(0)
+            shutil.rmtree(p, ignore_errors=True)
+            total -= sz
+    except OSError:
+        pass
+
+
+def ws_save(path, attached, made):
+    """Keeps the files the user attached (name, data) and the files the program saved in out/ (name, source path); trims to the limits."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    for nm, data in attached:
+        with open(os.path.join(path, nm), 'wb') as f:
+            f.write(data)
+    for nm, src in made:
+        shutil.copyfile(src, os.path.join(path, nm))
+    files = sorted(ws_files(path), key=lambda f: f[3])      # oldest first
+    total = sum(f[2] for f in files)
+    while files and (len(files) > WS_MAX_FILES or total > WS_MAX_BYTES):
+        nm, p, sz, _ = files.pop(0)
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        total -= sz
+    os.utime(path, None)
+
+
+def run_job(code, stdin_text='', inputs=None, wsid=None):
     work = tempfile.mkdtemp(prefix='job-')
     t0 = time.time()
     try:
@@ -168,7 +256,16 @@ def run_job(code, stdin_text='', inputs=None):
         os.makedirs(out_dir)
         in_dir = os.path.join(work, 'in')
         os.makedirs(in_dir)
-        for nm, data in clean_inputs(inputs):
+        wspath = ws_path(wsid)
+        if wspath:
+            ws_reap()
+            for nm, src, size, _ in ws_files(wspath):       # files from earlier runs of this chat come first ...
+                try:
+                    shutil.copyfile(src, os.path.join(in_dir, nm))
+                except OSError:
+                    pass
+        attached = clean_inputs(inputs)
+        for nm, data in attached:                           # ... and what the user attached now wins over them
             with open(os.path.join(in_dir, nm), 'wb') as f:
                 f.write(data)
         with open(os.path.join(work, '.stdin'), 'w', encoding='utf-8') as f:
@@ -195,7 +292,7 @@ def run_job(code, stdin_text='', inputs=None):
                 except OSError:
                     pass
                 p.wait()
-        files, total = [], 0
+        files, total, made = [], 0, []
         for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
             if len(files) >= MAX_FILES:
                 break
@@ -208,12 +305,24 @@ def run_job(code, stdin_text='', inputs=None):
             with open(entry.path, 'rb') as f:
                 data = f.read()
             total += len(data)
-            files.append({'name': re.sub(r'[^\w.\- ]', '_', entry.name)[:80] or 'file', 'size': len(data),
-                          'b64': base64.b64encode(data).decode()})
+            safe = re.sub(r'[^\w.\- ]', '_', entry.name)[:80] or 'file'
+            files.append({'name': safe, 'size': len(data), 'b64': base64.b64encode(data).decode()})
+            made.append((safe, entry.path))
         out_text, cut1 = read_text(so)
         err_text, cut2 = read_text(se)
-        return {'ok': True, 'stdout': out_text, 'stderr': err_text, 'exit': p.returncode, 'timedOut': timed_out, 'truncated': cut1 or cut2,
-                'ms': int((time.time() - t0) * 1000), 'files': files}
+        if p.returncode in (-9, -11) and not timed_out:       # killed from outside: almost always the memory limit of the small free machine
+            err_text += '\n[The program was stopped by the system, most likely because it ran out of memory (this machine has about 512 MB). Use less data, smaller images, or free memory with del.]'
+        elif p.returncode == -24:
+            err_text += '\n[The program used up its processing time.]'
+        res = {'ok': True, 'stdout': out_text, 'stderr': err_text, 'exit': p.returncode, 'timedOut': timed_out, 'truncated': cut1 or cut2,
+               'ms': int((time.time() - t0) * 1000), 'files': files}
+        if wspath:
+            try:
+                ws_save(wspath, attached, made)
+                res['workspace'] = [{'name': n, 'size': s} for n, _, s, _ in sorted(ws_files(wspath))][:WS_MAX_FILES]
+            except OSError:
+                app.logger.exception('workspace save failed')
+        return res
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -314,7 +423,7 @@ def run():
     if not gate.acquire(timeout=20):
         return jsonify(ok=False, error='The sandbox is busy. Try again in a moment.'), 429
     try:
-        return jsonify(run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs')))
+        return jsonify(run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs'), body.get('ws')))
     except Exception:  # never leak details
         app.logger.exception('job failed')
         return jsonify(ok=False, error='The sandbox could not run that.'), 500
@@ -386,7 +495,7 @@ def info():
     if not authed():
         return jsonify(ok=False, error='Wrong key.'), 401
     return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(),
-                   limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS},
+                   limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS, 'workspaceMinutes': WS_TTL // 60, 'workspaceFiles': WS_MAX_FILES},
                    helpers=['web.search', 'web.read', 'web.text', 'web.research', 'web.json', 'web.save', 'web.show'])
 
 
