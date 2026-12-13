@@ -1,7 +1,9 @@
 # ---- Python sandbox: libraries the AI's programs can import ----
 # Rules for this file: only things a program can really use here (no ports, no extra programs, no keyboard, memory 512 MB, every run starts empty).
 # One failing line stops the whole deploy: if a build fails, delete the line the log names and redeploy.
-# Not here on purpose: torch, tensorflow, spacy, xgboost, lightgbm (too big for the machine); web servers and async frameworks (a program cannot open a port);
+# Not here on purpose: torch, tensorflow, keras, jax, spacy, xgboost, lightgbm, catboost (too big for the machine; keras has no engine of its own,
+# it needs tensorflow, torch or jax underneath, so adding it alone only gives an import error). Neural networks: scikit-learn's MLPClassifier / MLPRegressor
+# are installed and runner.py tells the AI so. Boosted trees: scikit-learn's HistGradientBoosting. Also left out: web servers and async frameworks (a program cannot open a port);
 # nltk / textblob (download data on every run); rarfile (needs an unrar program); xhtml2pdf (needs system graphics libraries); boris (wrong package).
 
 # Service itself (do not remove)
