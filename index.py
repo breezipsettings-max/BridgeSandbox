@@ -63,6 +63,27 @@ EXTRA_LIBS = {'httpx': 'httpx', 'tenacity': 'tenacity', 'pydantic': 'pydantic', 
 RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
+
+# SPEED: the free machine has a tiny slice of one CPU, so work that every run repeated was very slow (about 10 times slower than a normal computer).
+# (1) matplotlib builds a font cache the first time it runs in a folder; every job had a NEW empty folder, so every chart paid for it again.
+#     All jobs now share one cache folder, filled once at start-up. (2) Importing numpy / pandas / scipy / scikit-learn / matplotlib reads many files from a slow disk;
+#     a throwaway process imports them once at start-up so they sit in memory when the first real program arrives.
+MPL_CACHE = os.path.join(tempfile.gettempdir(), 'sbx-mpl-cache')
+WARM_CODE = ('import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt; plt.figure(); plt.plot([1, 2]); plt.close("all"); '
+             'import numpy, pandas, scipy.stats, sklearn.neural_network, sklearn.ensemble, sklearn.linear_model, sklearn.model_selection, seaborn')
+
+
+def warm_up():
+    try:
+        os.makedirs(MPL_CACHE, exist_ok=True)
+        env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': MPL_CACHE, 'MPLCONFIGDIR': MPL_CACHE, 'MPLBACKEND': 'Agg', 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'}
+        subprocess.run([sys.executable, '-I', '-W', 'ignore', '-c', WARM_CODE], env=env, cwd=MPL_CACHE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
+    except Exception:
+        pass
+
+
+if os.environ.get('SANDBOX_NO_WARMUP') != '1':
+    threading.Thread(target=warm_up, daemon=True).start()
 # ---- workspace: files a chat made (or attached) stay for about an hour, so the next program of the SAME chat finds them in in/ ----
 WS_ROOT = os.path.join(tempfile.gettempdir(), 'sbws')
 WS_TTL = 60 * 60                                       # seconds a workspace is kept after its last use
@@ -285,7 +306,7 @@ def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None):
         env = {
             'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': work, 'TMPDIR': work, 'LANG': 'C.UTF-8',
             'PYTHONIOENCODING': 'utf-8', 'PYTHONDONTWRITEBYTECODE': '1', 'MPLBACKEND': 'Agg',
-            'MPLCONFIGDIR': os.path.join(work, '.mpl'), 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
+            'MPLCONFIGDIR': MPL_CACHE, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
             'MKL_NUM_THREADS': '1', 'NUMEXPR_NUM_THREADS': '1',
         }
         so, se = os.path.join(work, '.stdout'), os.path.join(work, '.stderr')
