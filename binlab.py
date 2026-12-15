@@ -24,6 +24,7 @@ import re as _re
 import struct as _struct
 
 _MAX_LINES = 400
+__version__ = '2026-12-15-f'     # printed by binlab.functions(): shows which copy of this file the sandbox is really running
 
 
 def _need(mod):
@@ -610,6 +611,7 @@ _GUIDE = [
 
 def functions():
     """Prints what each function of this module does."""
+    print('binlab version ' + __version__)
     for sig, what in _GUIDE:
         print('binlab.%-40s %s' % (sig, what))
     return [s.split('(')[0] for s, w in _GUIDE]
