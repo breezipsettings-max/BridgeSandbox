@@ -35,6 +35,8 @@ try:
 except Exception:             # a missing fetcher.py must not take the whole service down
     fetcher = None
 
+import langs
+
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024    # code plus up to a few input files (base64)
 
@@ -279,7 +281,7 @@ def ws_save(path, attached, made):
     os.utime(path, None)
 
 
-def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None):
+def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None, lang='python'):
     work = tempfile.mkdtemp(prefix='job-')
     t0 = time.time()
     try:
@@ -301,19 +303,24 @@ def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None):
                 f.write(data)
         with open(os.path.join(work, '.stdin'), 'w', encoding='utf-8') as f:
             f.write(stdin_text[:MAX_STDIN])
-        with open(os.path.join(work, 'main.py'), 'w', encoding='utf-8') as f:
-            f.write(code)
         env = {
             'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': work, 'TMPDIR': work, 'LANG': 'C.UTF-8',
             'PYTHONIOENCODING': 'utf-8', 'PYTHONDONTWRITEBYTECODE': '1', 'MPLBACKEND': 'Agg',
             'MPLCONFIGDIR': MPL_CACHE, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
             'MKL_NUM_THREADS': '1', 'NUMEXPR_NUM_THREADS': '1',
         }
+        if lang == 'python':
+            with open(os.path.join(work, 'main.py'), 'w', encoding='utf-8') as f:
+                f.write(code)
+            argv, pre = [sys.executable, '-I', RUNNER, 'main.py'], limits
+        else:
+            argv, env = langs.command(lang, work, code)
+            pre = langs.lock(work, WALL)
         so, se = os.path.join(work, '.stdout'), os.path.join(work, '.stderr')
         timed_out = False
         with open(so, 'wb') as fo, open(se, 'wb') as fe, open(os.path.join(work, '.stdin'), 'rb') as fi:
-            p = subprocess.Popen([sys.executable, '-I', RUNNER, 'main.py'], cwd=work, env=env, stdin=fi,
-                                 stdout=fo, stderr=fe, preexec_fn=limits, start_new_session=True)
+            p = subprocess.Popen(argv, cwd=work, env=env, stdin=fi,
+                                 stdout=fo, stderr=fe, preexec_fn=pre, start_new_session=True)
             end_at = time.time() + WALL
             while True:                                     # wait in 1-second steps so a cancelled run (the page stopped waiting) is ended at once
                 try:
@@ -329,6 +336,8 @@ def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None):
                             pass
                         p.wait()
                         break
+        if lang != 'python':
+            langs.clean_up(work)
         files, total, made = [], 0, []
         for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
             if len(files) >= MAX_FILES:
@@ -465,7 +474,12 @@ def run():
         return jsonify(ok=False, error='That program is too long to run here.'), 413
     if not os.path.exists(RUNNER):
         return jsonify(ok=False, error='runner.py is missing from the sandbox repo (it must sit next to index.py).'), 503
-    why = check(code)
+    lang = str(body.get('lang') or 'python').lower()
+    lang = langs.ALIASES.get(lang, lang)
+    if lang == 'python':
+        why = check(code)
+    else:
+        why = '' if lang in langs.available() else 'that language is not available on this sandbox'
     if why:
         return jsonify(ok=True, blocked=why, stdout='', stderr='', exit=None, timedOut=False, truncated=False, ms=0, files=[])
     if not gate.acquire(timeout=20):
@@ -476,7 +490,7 @@ def run():
 
     def work():
         try:
-            box['r'] = run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs'), body.get('ws'), cancel)
+            box['r'] = run_job(code, stdin_text if isinstance(stdin_text, str) else '', body.get('inputs'), body.get('ws'), cancel, lang)
         except Exception:  # never leak details
             app.logger.exception('job failed')
             box['r'] = {'ok': False, 'error': 'The sandbox could not run that.'}
@@ -563,7 +577,7 @@ def info():
         return jsonify(ok=False, error='SANDBOX_KEY is not set on this service.'), 503
     if not authed():
         return jsonify(ok=False, error='Wrong key.'), 401
-    return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(), more=extra_libs(),
+    return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(), more=extra_libs(), langs=langs.available(),
                    limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS, 'workspaceMinutes': WS_TTL // 60, 'workspaceFiles': WS_MAX_FILES},
                    helpers=['web.search', 'web.read', 'web.text', 'web.research', 'web.json', 'web.save', 'web.show'])
 
