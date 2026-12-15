@@ -126,3 +126,4 @@ toolz>=0.12
 sortedcontainers>=2.4
 more-itertools>=10.5
 tqdm>=4.66
+nodejs-wheel-binaries>=22,<23
