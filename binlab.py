@@ -13,6 +13,8 @@ the file is only read and taken apart. Attached files are in the folder in/ (the
     binlab.il("in/x.dll", "Type.Method")    .NET only: the IL of a method, line by line (what a decompiler starts from)
     binlab.dotnet_strings("in/x.dll")       .NET only: the text constants in the code
     binlab.dotnet_refs("in/x.dll")          .NET only: other assemblies it uses, outside calls (P/Invoke) and members it calls
+    binlab.dotnet_overview("in/x.dll")      .NET only: one-call summary = types + what it uses + text constants (also named dotnet_reflect, dotnet_info)
+    binlab.functions()                      prints this list of function names (use only these names)
 
 Every function prints a plain report and also returns the data. Big results are cut so the output stays readable: ask for a smaller part.
 It is a static reader: it shows structure and code, it does not prove what a program does.
@@ -369,8 +371,11 @@ def dotnet_methods(path, name=''):
     return res
 
 
-def il(path, method, limit=400):
-    """The IL of the first method whose full name ('Type.Method') contains `method`."""
+def il(path, method='', limit=400):
+    """The IL of the first method whose full name ('Type.Method') contains `method`. Without a method name it lists the methods to pick from."""
+    if not method:
+        print('[binlab] il needs a method name, for example binlab.il(path, "Tick"). The methods in this file are:')
+        return dotnet_methods(path, '')
     dncil_mod = _need('dncil')
     from dncil.clr.token import Token
     from dncil.cil.body import CilMethodBody
@@ -524,3 +529,35 @@ def dotnet_refs(path):
     L.append('MEMBERS it calls (%d): ' % len(mem) + ', '.join(mem[:150]) + (', ... +%d' % (len(mem) - 150) if len(mem) > 150 else ''))
     _say(L)
     return L
+
+
+# ---------------------------------------------------------------- overview, aliases, help
+def dotnet_overview(path, strings_limit=40):
+    """One call for a .NET file: its types, what it uses and its text constants (a short first look)."""
+    print('== TYPES ==')
+    types = dotnet_types(path)
+    print('\n== USES ==')
+    refs = dotnet_refs(path)
+    print('\n== TEXT CONSTANTS ==')
+    strs = dotnet_strings(path, limit=strings_limit)
+    return {'types': types, 'refs': refs, 'strings': strs}
+
+
+dotnet_reflect = dotnet_info = dotnet_summary = dotnet_overview      # names an AI tends to guess
+
+
+def functions():
+    """Prints the names of the functions this module really has."""
+    names = sorted(n for n, v in globals().items() if callable(v) and not n.startswith('_') and getattr(v, '__module__', None) == __name__)
+    print('binlab functions: ' + ', '.join(names))
+    return names
+
+
+def __getattr__(name):
+    # a wrong name gets the real list instead of a bare AttributeError
+    if name.startswith('_'):
+        raise AttributeError(name)
+    import difflib
+    names = sorted(n for n, v in globals().items() if callable(v) and not n.startswith('_') and getattr(v, '__module__', None) == __name__)
+    close = difflib.get_close_matches(name, names, n=3, cutoff=0.4)
+    raise AttributeError('binlab has no function \"%s\".%s Real functions: %s' % (name, (' Closest: ' + ', '.join(close) + '.') if close else '', ', '.join(names)))
