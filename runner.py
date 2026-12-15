@@ -31,7 +31,8 @@ LIBS = ('numpy, pandas, scipy, scikit-learn, statsmodels, sympy, networkx, matpl
         'mpmath, sortedcontainers, more_itertools, jinja2, chardet, emoji, and the helper module web (only those marked installed on this server work). '
         'Also: httpx, tenacity, pydantic, attrs, rich, prettytable, markdownify, html2text, ftfy, langdetect, textdistance, jellyfish, num2words, inflect, babel, pycountry, '
         'phonenumbers, stdnum, dateparser, arrow, croniter, holidays, jsonschema, jmespath, jsonpath_ng, json5, orjson, msgpack, xmltodict, defusedxml, lark, email_validator, '
-        'filetype, zstandard, py7zr, Crypto (pycryptodome), docx2txt, docxtpl, odf, striprtf, ebooklib')   # keep in step with EXTRA_LIBS in index.py
+        'filetype, zstandard, py7zr, Crypto (pycryptodome), docx2txt, docxtpl, odf, striprtf, ebooklib, pefile, dnfile, dncil, capstone, elftools, macholib. '
+        'Program files (dll exe so dylib): import binlab, then binlab.info("in/x.dll") first; see its docstring (strings, imports, exports, disasm, .NET types and IL). Static only, nothing is run.')   # keep in step with EXTRA_LIBS in index.py
 
 
 # Libraries that are too big for the free machine, and what to use in their place (shown after a failed import so the AI does not give up or retry)
@@ -115,9 +116,9 @@ def install_guard():
         pass
     roots.update(real(p) for p in ('/usr/lib', '/usr/local/lib', '/usr/share', '/lib', '/lib64', '/etc/ssl', '/etc/pki', '/etc/ca-certificates'))
     roots.discard('/')
-    own = {real(os.path.join(HERE, 'web.py')), real(os.path.join(HERE, 'fetcher.py'))}     # `import web` needs these two files, nothing else of the service
+    own = {real(os.path.join(HERE, 'web.py')), real(os.path.join(HERE, 'fetcher.py')), real(os.path.join(HERE, 'binlab.py'))}     # `import web` needs these two files and `import binlab` the third, nothing else of the service
     fixed = {real(p) for p in OPEN_FILES} | own
-    here = real(HERE)                                 # the service folder: only its LISTING is allowed (Python must list it to find `import web`); reading any file in it except web.py and fetcher.py stays blocked
+    here = real(HERE)                                 # the service folder: only its LISTING is allowed (Python must list it to find `import web`); reading any file in it except web.py, fetcher.py and binlab.py stays blocked
     roots = tuple(sorted(roots))
 
     def inside(p, base):
