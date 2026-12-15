@@ -60,7 +60,8 @@ EXTRA_LIBS = {'httpx': 'httpx', 'tenacity': 'tenacity', 'pydantic': 'pydantic', 
               'jsonschema': 'jsonschema', 'jmespath': 'jmespath', 'jsonpath-ng': 'jsonpath_ng', 'json5': 'json5', 'jsonlines': 'jsonlines',
               'orjson': 'orjson', 'msgpack': 'msgpack', 'xmltodict': 'xmltodict', 'defusedxml': 'defusedxml', 'lark': 'lark',
               'email-validator': 'email_validator', 'filetype': 'filetype', 'zstandard': 'zstandard', 'py7zr': 'py7zr', 'pycryptodome': 'Crypto',
-              'docx2txt': 'docx2txt', 'docxtpl': 'docxtpl', 'odfpy': 'odf', 'striprtf': 'striprtf', 'ebooklib': 'ebooklib'}
+              'docx2txt': 'docx2txt', 'docxtpl': 'docxtpl', 'odfpy': 'odf', 'striprtf': 'striprtf', 'ebooklib': 'ebooklib',
+              'pefile': 'pefile', 'dnfile': 'dnfile', 'dncil': 'dncil', 'capstone': 'capstone', 'pyelftools': 'elftools', 'macholib': 'macholib'}
 # ^ the rest of requirements.txt: pip name -> the name to import. /info reports the ones really installed (names only) so the AI can use them
 RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
