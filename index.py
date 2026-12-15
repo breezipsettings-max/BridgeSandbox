@@ -38,14 +38,14 @@ except Exception:             # a missing fetcher.py must not take the whole ser
 import langs
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024    # code plus up to a few input files (base64)
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024    # code plus up to a few input files (base64: 6 MB of files is about 8 MB)
 
 KEY = os.environ.get('SANDBOX_KEY', '')
 WALL = max(5, min(int(os.environ.get('SANDBOX_SECONDS', '600')), 900))   # seconds one job may run (default 10 minutes; set SANDBOX_SECONDS on Render to change it, max 900)
 MAX_CODE = 40000
 MAX_TEXT = 20000                       # characters of output kept
 MAX_FILES, MAX_TOTAL = 10, 9 * 1024 * 1024
-MAX_INPUTS, MAX_INPUT_BYTES = 6, 4 * 1024 * 1024      # files the user attached, placed in in/
+MAX_INPUTS, MAX_INPUT_BYTES = 6, 6 * 1024 * 1024      # files the user attached, placed in in/
 MAX_STDIN = 20000
 LIB_NAMES = ['numpy', 'pandas', 'scipy', 'scikit-learn', 'statsmodels', 'sympy', 'networkx', 'matplotlib', 'seaborn', 'plotly', 'pillow',
              'scikit-image', 'opencv-python-headless', 'imageio', 'wordcloud', 'python-docx', 'openpyxl', 'xlsxwriter', 'xlrd', 'python-pptx',
