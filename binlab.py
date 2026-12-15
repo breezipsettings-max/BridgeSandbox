@@ -544,20 +544,44 @@ def dotnet_overview(path, strings_limit=40):
 
 
 dotnet_reflect = dotnet_info = dotnet_summary = dotnet_overview      # names an AI tends to guess
+dotnet_il = dotnet_decompile = dotnet_disasm = il_method = il_dump = il      # the IL of one method
+dotnet_class = dotnet_type = dotnet_members = dotnet_method = dotnet_methods  # the methods of a type or by name
+
+_GUIDE = [
+    ('info(path)', 'short report on any program file (header, sections, imports, exports, .NET or not)'),
+    ('strings(path)', 'readable text inside'),
+    ('imports(path) / exports(path)', 'what it uses from other libraries / what it offers'),
+    ('disasm(path, name_or_address, count)', 'machine instructions (native files)'),
+    ('dotnet_overview(path)', '.NET: first look = types + what it uses + text constants'),
+    ('dotnet_types(path)', '.NET: all types with their method counts'),
+    ('dotnet_methods(path, "CoopNet")', '.NET: the methods of a class, or any method whose name contains the text'),
+    ('il(path, "CoopNet.Tick")', '.NET: the IL code of one method (needs a method name)'),
+    ('dotnet_strings(path)', '.NET: text constants in the code'),
+    ('dotnet_refs(path)', '.NET: assemblies, outside calls and members it calls'),
+]
 
 
 def functions():
-    """Prints the names of the functions this module really has."""
-    names = sorted(n for n, v in globals().items() if callable(v) and not n.startswith('_') and getattr(v, '__module__', None) == __name__)
-    print('binlab functions: ' + ', '.join(names))
-    return names
+    """Prints what each function of this module does."""
+    for sig, what in _GUIDE:
+        print('binlab.%-40s %s' % (sig, what))
+    return [s.split('(')[0] for s, w in _GUIDE]
 
 
 def __getattr__(name):
-    # a wrong name gets the real list instead of a bare AttributeError
+    # a wrong name gets what the right function would be, not a bare AttributeError
     if name.startswith('_'):
         raise AttributeError(name)
-    import difflib
-    names = sorted(n for n, v in globals().items() if callable(v) and not n.startswith('_') and getattr(v, '__module__', None) == __name__)
-    close = difflib.get_close_matches(name, names, n=3, cutoff=0.4)
-    raise AttributeError('binlab has no function \"%s\".%s Real functions: %s' % (name, (' Closest: ' + ', '.join(close) + '.') if close else '', ', '.join(names)))
+    words = set(name.lower().split('_'))
+    pick = None
+    for keys, fn in ((('il', 'disasm', 'decompile', 'body', 'code', 'instructions'), 'il(path, "Type.Method")'),
+                     (('method', 'methods', 'class', 'type', 'member', 'members'), 'dotnet_methods(path, "ClassName") or dotnet_types(path)'),
+                     (('string', 'strings', 'text', 'const', 'constants'), 'dotnet_strings(path)'),
+                     (('ref', 'refs', 'import', 'imports', 'call', 'calls', 'pinvoke', 'assembly', 'assemblies'), 'dotnet_refs(path)'),
+                     (('info', 'reflect', 'overview', 'summary', 'inspect', 'analyze'), 'dotnet_overview(path)')):
+        if words & set(keys):
+            pick = fn
+            break
+    msg = 'binlab has no function "%s".%s Real functions:\n' % (name, (' You probably want binlab.' + pick + '.') if pick else '')
+    msg += '\n'.join('  binlab.%s   %s' % (s, w) for s, w in _GUIDE)
+    raise AttributeError(msg)
