@@ -371,6 +371,27 @@ def dotnet_methods(path, name=''):
     return res
 
 
+def _raw_il(raw, off, limit=512):
+    """The IL bytes of a method body as hex, for when dncil cannot be used. Reads the tiny or fat method header by hand."""
+    try:
+        b0 = raw[off]
+        if b0 & 3 == 2:                                    # tiny header: the size of the code is in the top 6 bits
+            size, start, kind = b0 >> 2, off + 1, 'tiny header'
+        elif b0 & 3 == 3:                                  # fat header: size in 4-byte units in raw[off+1], code size at +4
+            start = off + (raw[off + 1] >> 4) * 4
+            size, kind = _struct.unpack('<I', raw[off + 4:off + 8])[0], 'fat header'
+        else:
+            return ['(the method header is not recognised)']
+        code = raw[start:start + size]
+        out = ['%s, %d bytes of IL%s' % (kind, size, ' (first %d shown)' % limit if size > limit else '')]
+        code = code[:limit]
+        for i in range(0, len(code), 16):
+            out.append('IL_%04X: %s' % (i, ' '.join('%02X' % x for x in code[i:i + 16])))
+        return out
+    except Exception as e:
+        return ['(the raw bytes could not be read: %s)' % e]
+
+
 def il(path, method='', limit=400):
     """The IL of the first method whose full name ('Type.Method') contains `method`. Without a method name it lists the methods to pick from."""
     if not method:
@@ -442,10 +463,11 @@ def il(path, method='', limit=400):
     try:
         body = CilMethodBody(Reader(raw[off:off + 64 * 1024]))
     except MethodBodyFormatError as e:
+        _say(['Raw bytes of the method body:'] + _raw_il(raw, off))
         raise ValueError('[binlab] the method body could not be read: %s' % e)
     except (AttributeError, TypeError, struct.error) as e:
+        _say(['Raw bytes of the method body:'] + _raw_il(raw, off))
         raise ValueError('[binlab] the installed dncil could not read this method body (%s: %s)' % (type(e).__name__, e))
-    lines = ['%s.%s   (%d IL instructions, %d local variables, max stack %d)' % (tn, _sig(m), len(body.instructions), len(body.local_vars or []), body.max_stack)]
     mt = pe.net.mdtables
 
     def resolve(tok):
@@ -461,23 +483,48 @@ def il(path, method='', limit=400):
         except Exception:
             return '0x%08X' % tok
 
-    for ins in body.instructions[:int(limit)]:
-        op = ins.operand
-        if ins.opcode.name == 'ldstr':
+    # Everything below only READS attributes of dncil's objects and never assumes one exists: dncil versions differ
+    # (a missing 'local_vars' already broke this once). One odd instruction never stops the listing.
+    try:
+        ins_list = list(getattr(body, 'instructions', None) or [])
+        nloc = None
+        for a in ('local_vars', 'locals', 'local_variables'):
+            v = getattr(body, a, None)
+            if v is not None:
+                try:
+                    nloc = len(v)
+                except Exception:
+                    pass
+                break
+        lines = ['%s.%s   (%d IL instructions, max stack %s%s)' % (tn, _sig(m), len(ins_list), getattr(body, 'max_stack', '?'),
+                                                                   (', %d local variables' % nloc) if nloc is not None else '')]
+        for ins in ins_list[:int(limit)]:
             try:
-                txt = pe.net.user_strings.get_us(op.rid).value
-            except Exception:
-                txt = '?'
-            arg = repr(txt)[:120]
-        elif isinstance(op, Token):
-            arg = resolve(int(op.value))
-        elif op is None:
-            arg = ''
-        else:
-            arg = str(op)
-        lines.append('IL_%04X: %-12s %s' % (ins.offset, ins.opcode.name, arg))
-    if len(body.instructions) > int(limit):
-        lines.append('... +%d more instructions' % (len(body.instructions) - int(limit)))
+                op = getattr(ins, 'operand', None)
+                name = getattr(getattr(ins, 'opcode', None), 'name', '?')
+                if name == 'ldstr':
+                    try:
+                        us = pe.net.user_strings.get_us(op.rid)
+                        txt = getattr(us, 'value', us)
+                        if isinstance(txt, (bytes, bytearray)):
+                            txt = bytes(txt).decode('utf-16-le', 'replace')
+                    except Exception:
+                        txt = '?'
+                    arg = repr(txt)[:120]
+                elif isinstance(op, Token):
+                    arg = resolve(int(op.value))
+                elif op is None:
+                    arg = ''
+                else:
+                    arg = str(op)
+                lines.append('IL_%04X: %-12s %s' % (getattr(ins, 'offset', 0), name, arg))
+            except Exception as e:
+                lines.append('IL_%04X: (this instruction could not be shown: %s)' % (getattr(ins, 'offset', 0) or 0, type(e).__name__))
+        if len(ins_list) > int(limit):
+            lines.append('... +%d more instructions' % (len(ins_list) - int(limit)))
+    except Exception as e:
+        lines = ['[binlab] dncil read the method but its result could not be listed (%s: %s). Raw bytes of the method body instead:' % (type(e).__name__, e)]
+        lines += _raw_il(raw, off)
     _say(lines)
     return lines
 
