@@ -395,7 +395,15 @@ def il(path, method, limit=400):
         return []
     off = pe.get_offset_from_rva(rva)
 
-    class Reader:
+    # dncil wants a reader with read_uint8(), read_int32() and so on (each gives a 1-tuple, like struct.unpack),
+    # not only read/tell/seek. Use dncil's own base class when this version has one, and add any helper it lacks.
+    import struct
+    try:
+        from dncil.cil.body.reader import CilMethodBodyReaderBase as _RBase
+    except Exception:
+        _RBase = object
+
+    class Reader(_RBase):
         def __init__(self, data):
             self.d, self.o = data, 0
 
@@ -411,10 +419,27 @@ def il(path, method, limit=400):
             self.o = o if w == 0 else self.o + o
             return self.o
 
+    def _mk(fmt):
+        size = struct.calcsize(fmt)
+
+        def f(self):
+            b = self.read(size)
+            if len(b) != size:
+                raise MethodBodyFormatError('the method body ends too early')
+            return struct.unpack(fmt, b)
+        return f
+    for _n, _f in (('int8', '<b'), ('uint8', '<B'), ('int16', '<h'), ('uint16', '<H'), ('int32', '<i'), ('uint32', '<I'),
+                   ('int64', '<q'), ('uint64', '<Q'), ('single', '<f'), ('double', '<d')):
+        if not callable(getattr(Reader, 'read_' + _n, None)) or getattr(getattr(Reader, 'read_' + _n), '__isabstractmethod__', False):
+            setattr(Reader, 'read_' + _n, _mk(_f))
+    Reader.__abstractmethods__ = frozenset()   # in case the base class marked those helpers abstract
+
     try:
         body = CilMethodBody(Reader(raw[off:off + 64 * 1024]))
     except MethodBodyFormatError as e:
         raise ValueError('[binlab] the method body could not be read: %s' % e)
+    except (AttributeError, TypeError, struct.error) as e:
+        raise ValueError('[binlab] the installed dncil could not read this method body (%s: %s)' % (type(e).__name__, e))
     lines = ['%s.%s   (%d IL instructions, %d local variables, max stack %d)' % (tn, _sig(m), len(body.instructions), len(body.local_vars or []), body.max_stack)]
     mt = pe.net.mdtables
 
