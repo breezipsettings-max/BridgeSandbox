@@ -127,3 +127,11 @@ sortedcontainers>=2.4
 more-itertools>=10.5
 tqdm>=4.66
 nodejs-wheel-binaries>=22,<23
+
+# Program-file reading (binlab): static only, nothing is ever run
+pefile>=2024.8
+dnfile>=0.15
+dncil>=1.0
+capstone>=5.0
+pyelftools>=0.31
+macholib>=1.16
