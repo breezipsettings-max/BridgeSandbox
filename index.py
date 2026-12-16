@@ -7,7 +7,7 @@ POST /run    {code, stdin?, inputs?[{name,b64}], ws?} -> {ok, stdout, stderr, ex
 POST /open   {url, max?}  -> {ok, fetched, url, title, text, links[{text,url}], truncated, error}   (reads one public web page, PDF or text)
 POST /search {q, n?}      -> {ok, results[{title,url,snippet}], source, error}                        (searches the web)
 GET  /info                -> {ok, python, libs{name: version}, more[import names], limits, helpers}    (needs the key; the site tells the AI what is installed)
-GET  /ping                -> ok   (the main site uses this to wake the service up; do NOT point cron-job at it)
+GET  /ping                -> 204, empty body   (the main site uses this to wake the service up; do NOT point cron-job at it)
 Start command (Render):  gunicorn index:app --workers 1 --threads 6 --timeout 900     (ONE worker: the job gate below lives in memory)
 """
 import ast
@@ -456,9 +456,10 @@ def home():
     return 'Python sandbox. Nothing to see here.'
 
 
-@app.get('/ping')
+@app.route('/ping', methods=['GET', 'HEAD'])
 def ping():
-    return 'ok'
+    # Empty body on purpose: an uptime checker (cron-job.org stops at a small response size) must never receive more than headers from here.
+    return Response(status=204, headers={'Cache-Control': 'no-store'})
 
 
 @app.post('/run')
