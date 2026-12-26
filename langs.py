@@ -1,11 +1,17 @@
 """Languages besides Python. They are locked in by the kernel: Landlock (only system folders and the job folder are visible,
 so no /proc, no other chats' files) and seccomp (no internet sockets). If either cannot be set up, or a language fails a
 test run inside the lock, it is not offered."""
-import ctypes, os, platform, resource, shutil, signal, struct, subprocess, sys, tempfile
+import ctypes, os, platform, resource, shlex, shutil, signal, struct, subprocess, sys, tempfile
+
+LUA = ('import sys\n'
+       'from lupa.lua54 import LuaRuntime\n'
+       'try: LuaRuntime(register_eval=False, register_builtins=False).execute(open("main.lua", encoding="utf-8").read())\n'
+       'except Exception as e: sys.exit("lua: %s" % e)')
 
 LANGS = {   # id: (name, file, programs needed, shell command, hello world)
     'javascript': ('JavaScript', 'main.js', ['node'], 'exec node --max-old-space-size=256 main.js', 'console.log(1)'),
     'typescript': ('TypeScript', 'main.ts', ['node'], 'exec node --experimental-strip-types --max-old-space-size=256 main.ts', 'const a: number = 1; console.log(a)'),
+    'lua': ('Lua 5.4', 'main.lua', [sys.executable], 'exec %s -I -c %s' % (shlex.quote(sys.executable), shlex.quote(LUA)), 'print(1)'),
     'bash': ('Bash', 'main.sh', ['bash'], 'exec bash main.sh', 'echo 1'),
     'c': ('C', 'main.c', ['gcc'], 'gcc main.c -o app -lm && exec ./app', '#include <stdio.h>\nint main(){puts("1");}'),
     'cpp': ('C++', 'main.cpp', ['g++'], 'g++ main.cpp -o app && exec ./app', '#include <iostream>\nint main(){std::cout<<1;}'),
@@ -40,6 +46,7 @@ def _landlock(work):
     fd = _must(libc.syscall(444, ctypes.byref(ctypes.c_uint64(0x1FFF)), 8, 0))     # every file right of Landlock ABI 1
     read_exec, everything = 1 | 4 | 8, 0x1FFF
     rules = [(p, read_exec) for p in ('/usr', '/bin', '/lib', '/lib64', '/etc', '/opt', NODE_DIR and os.path.dirname(NODE_DIR))]
+    rules += [(p, read_exec) for p in (sys.prefix, sys.base_prefix)]     # Python itself, for Lua
     rules += [('/dev/null', 2 | 4), ('/dev/urandom', 4), (work, everything)]
     for path, rights in rules:
         if path and os.path.exists(path):
