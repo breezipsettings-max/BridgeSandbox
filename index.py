@@ -67,6 +67,45 @@ RUNNER = os.path.join(HERE, 'runner.py')
 FETCHER = os.path.join(HERE, 'fetcher.py')
 gate = threading.Semaphore(1)          # one program at a time: the free machine is small
 
+SERVICE_MB = 110                       # room kept free for the web service itself
+
+
+def memory_cap():
+    """RAM one job may use: SANDBOX_MEMORY_MB (default 512), lowered when the whole machine is too small for that."""
+    want = max(64, int(os.environ.get('SANDBOX_MEMORY_MB', '512')))
+    for path in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+        try:
+            with open(path) as f:
+                total = int(f.read()) // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+        if total < 1 << 20:            # a huge number means "no limit"
+            return max(64, min(want, total - SERVICE_MB))
+    return want
+
+
+MEMORY_MB = memory_cap()
+
+
+def job_memory_mb(root):
+    """Resident RAM of the job: its session plus every descendant."""
+    procs = {}
+    for pid in os.listdir('/proc'):
+        if pid.isdigit():
+            try:
+                with open('/proc/%s/stat' % pid, 'rb') as f:
+                    s = f.read().rsplit(b')', 1)[1].split()
+                procs[int(pid)] = (int(s[1]), int(s[3]), int(s[21]))     # parent, session, pages
+            except (OSError, IndexError, ValueError):
+                pass
+    mine = {p for p, v in procs.items() if p == root or v[1] == root}
+    while True:
+        more = {p for p, v in procs.items() if v[0] in mine} - mine
+        if not more:
+            break
+        mine |= more
+    return sum(procs[p][2] for p in mine) * os.sysconf('SC_PAGE_SIZE') // (1024 * 1024), mine
+
 # SPEED: the free machine has a tiny slice of one CPU, so work that every run repeated was very slow (about 10 times slower than a normal computer).
 # (1) matplotlib builds a font cache the first time it runs in a folder; every job had a NEW empty folder, so every chart paid for it again.
 #     All jobs now share one cache folder, filled once at start-up. (2) Importing numpy / pandas / scipy / scikit-learn / matplotlib reads many files from a slow disk;
@@ -169,7 +208,7 @@ def check(code):
 def limits():
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (WALL, WALL + 2))
-    resource.setrlimit(resource.RLIMIT_AS, (750 * 1024 * 1024,) * 2)
+    resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024,) * 2)    # address space only; real RAM is watched in run_job
     resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024,) * 2)
     resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -318,19 +357,28 @@ def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None, lang='pyth
             argv, env = langs.command(lang, work, code)
             pre = langs.lock(work, WALL)
         so, se = os.path.join(work, '.stdout'), os.path.join(work, '.stderr')
-        timed_out = False
+        timed_out = over_memory = False
+        peak = 0
         with open(so, 'wb') as fo, open(se, 'wb') as fe, open(os.path.join(work, '.stdin'), 'rb') as fi:
             p = subprocess.Popen(argv, cwd=work, env=env, stdin=fi,
                                  stdout=fo, stderr=fe, preexec_fn=pre, start_new_session=True)
             end_at = time.time() + WALL
-            while True:                                     # wait in 1-second steps so a cancelled run (the page stopped waiting) is ended at once
+            while True:                                     # short steps: watch memory, the clock and a cancelled run
                 try:
-                    p.wait(timeout=1)
+                    p.wait(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
                     stop = bool(cancel is not None and cancel.is_set())
-                    if stop or time.time() >= end_at:
-                        timed_out = not stop
+                    used, pids = job_memory_mb(p.pid)
+                    peak = max(peak, used)
+                    over_memory = used > MEMORY_MB
+                    if stop or over_memory or time.time() >= end_at:
+                        timed_out = not stop and not over_memory
+                        for pid in pids:
+                            try:
+                                os.kill(pid, 9)
+                            except OSError:
+                                pass
                         try:
                             os.killpg(p.pid, 9)
                         except OSError:
@@ -357,12 +405,14 @@ def run_job(code, stdin_text='', inputs=None, wsid=None, cancel=None, lang='pyth
             made.append((safe, entry.path))
         out_text, cut1 = read_text(so)
         err_text, cut2 = read_text(se)
-        if p.returncode in (-9, -11) and not timed_out:       # killed from outside: almost always the memory limit of the small free machine
-            err_text += '\n[The program was stopped by the system, most likely because it ran out of memory (this machine has about 512 MB). Use less data, smaller images, or free memory with del.]'
+        if over_memory:
+            err_text += '\n[Stopped: the program passed the memory limit of %d MB. Use less data, read files in pieces, or make smaller images.]' % MEMORY_MB
+        elif p.returncode in (-9, -11) and not timed_out:     # killed from outside, or crashed
+            err_text += '\n[The program was stopped by the system (out of memory or a crash).]'
         elif p.returncode == -24:
             err_text += '\n[The program used up its processing time.]'
         res = {'ok': True, 'stdout': out_text, 'stderr': err_text, 'exit': p.returncode, 'timedOut': timed_out, 'truncated': cut1 or cut2,
-               'ms': int((time.time() - t0) * 1000), 'files': files}
+               'ms': int((time.time() - t0) * 1000), 'files': files, 'peakMB': peak, 'memoryExceeded': over_memory}
         if wspath:
             try:
                 ws_save(wspath, attached, made)
@@ -580,7 +630,7 @@ def info():
     if not authed():
         return jsonify(ok=False, error='Wrong key.'), 401
     return jsonify(ok=True, python='%d.%d.%d' % sys.version_info[:3], libs=lib_versions(), more=extra_libs(), langs=langs.available(),
-                   limits={'seconds': WALL, 'memoryMB': 750, 'files': MAX_FILES, 'inputs': MAX_INPUTS, 'workspaceMinutes': WS_TTL // 60, 'workspaceFiles': WS_MAX_FILES},
+                   limits={'seconds': WALL, 'memoryMB': MEMORY_MB, 'files': MAX_FILES, 'inputs': MAX_INPUTS, 'workspaceMinutes': WS_TTL // 60, 'workspaceFiles': WS_MAX_FILES},
                    helpers=['web.search', 'web.read', 'web.text', 'web.research', 'web.json', 'web.save', 'web.show'])
 
 
