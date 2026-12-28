@@ -29,7 +29,7 @@ import re as _re
 import struct as _struct
 
 _MAX_LINES = 400
-__version__ = '2.0 (2026-12-28)'     # printed by binlab.functions(): shows which copy of this file the sandbox is really running
+__version__ = '2.1 (2026-12-28)'     # printed by binlab.functions(): shows which copy of this file the sandbox is really running
 
 
 def _need(mod):
@@ -179,6 +179,13 @@ def _macho_syms(path):
 
 
 # ---------------------------------------------------------------- strings
+def _found_texts(path, min=5):
+    d = _read(path)[:30 * 1024 * 1024]
+    out = {m.group().decode('ascii')[:200] for m in _re.finditer(rb'[\x20-\x7e]{%d,}' % min, d)}
+    out.update(m.group().decode('utf-16le', 'ignore')[:200] for m in _re.finditer(rb'(?:[\x20-\x7e]\x00){%d,}' % min, d))
+    return out
+
+
 def strings(path, min=6, limit=300):
     d = _read(path)[:30 * 1024 * 1024]
     found = set()
@@ -671,7 +678,7 @@ def functions(path=None, limit=150):
 # ================================================================ version 2: deeper PE reading and native code analysis
 _API_GROUPS = (
     ('anti-debug / environment checks', r'^(IsDebuggerPresent|CheckRemoteDebuggerPresent|NtQueryInformationProcess|OutputDebugString|ptrace)'),
-    ('other processes and memory', r'^(OpenProcess|ReadProcessMemory|WriteProcessMemory|VirtualAllocEx|CreateRemoteThread|QueueUserAPC|SetWindowsHookEx|NtUnmapViewOfSection|SetThreadContext|CreateToolhelp32Snapshot|Process32)'),
+    ('process and thread control (own or other processes)', r'^(OpenProcess|ReadProcessMemory|WriteProcessMemory|VirtualAllocEx|CreateRemoteThread|QueueUserAPC|SetWindowsHookEx|NtUnmapViewOfSection|SetThreadContext|CreateToolhelp32Snapshot|Process32)'),
     ('starting programs', r'^(CreateProcess|ShellExecute|WinExec|system$|popen|execv)'),
     ('loading code', r'^(LoadLibrary|GetProcAddress|GetModuleHandle|FreeLibrary|dlopen|dlsym)'),
     ('registry', r'^Reg(Open|Create|Query|Set|Delete|Enum|Close|GetValue)'),
@@ -1513,6 +1520,48 @@ def _dotnet_brief(path):
     print('text constants: ' + ', '.join(repr(x[:60]) for x in strs))
 
 
+_SYSTEM_NAMES = ('winmm.dll', 'version.dll', 'winhttp.dll', 'wininet.dll', 'dinput8.dll', 'dsound.dll', 'd3d9.dll', 'd3d11.dll', 'dxgi.dll',
+                 'xinput1_3.dll', 'xinput1_4.dll', 'dbghelp.dll', 'steam_api.dll', 'steam_api64.dll', 'steamclient.dll', 'steamclient64.dll')
+_NOISE = _re.compile(r'^(\.\?A|\?|api-ms-|ext-ms-)|^(kernel32|user32|advapi32|shell32|ws2_32|wldap32)\.dll$', _re.I)
+_TELLING = _re.compile(r'https?://|\b[\w-]+\.(me|com|net|org|ru|io|gg)\b|\.(dll|exe|txt|ini|json|cfg|log|bat|ps1)\b|SOFTWARE\\|HKEY_|Failed to (load|open|find)|^mono_|hook|inject|password|token|cookie', _re.I)
+
+
+def _highlights(path):
+    """What an investigator should look at first. Fixed checks, so every run gives the same answer."""
+    L = []
+    if kind(path) == 'pe':
+        pe = _pe_full(path)
+        hidden = [_d(x.Name).strip('\x00') for x in pe.sections if x.Characteristics & 0x20000000 and
+                  ((x.SizeOfRawData == 0 and x.Misc_VirtualSize > 0x10000) or (x.SizeOfRawData > 0x10000 and x.get_entropy() > 7.2))]
+        if hidden:
+            L.append('PACKED OR PROTECTED (INFERRED from sections %s): most real code is probably hidden, so the function results below are INCOMPLETE and say little.' % ', '.join(hidden))
+        exp = getattr(pe, 'DIRECTORY_ENTRY_EXPORT', None)
+        inner = _d(exp.name).lower() if exp and exp.name else _os.path.basename(str(path)).lower()
+        signed = bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[4].Size)
+        if inner in _SYSTEM_NAMES and not signed:
+            L.append('NAME CHECK: calls itself %s, a well-known Windows or Steam file name, but has no embedded signature. It may be a stand-in; compare its hash with a genuine copy.' % inner)
+        names = {_d(i.name) for e in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []) for i in e.imports if i.name}
+        if {'SetThreadContext', 'SuspendThread', 'VirtualProtect'} <= names:
+            L.append('HOOKING PATTERN (INFERRED): imports used to pause threads and rewrite running code.')
+    texts = sorted({t for t in _found_texts(path) if _TELLING.search(t) and not _NOISE.search(t)}, key=len)[:30]
+    c = None
+    if kind(path) in ('pe', 'elf'):
+        try:
+            c = _code(path)
+        except Exception:
+            pass
+    where = {}
+    if c:
+        for a, uses in c.xref.items():
+            t = c.img.text_at(a)
+            if t:
+                where.setdefault(t[:80], set()).update(c.name(u[0])[:40] for u in uses)
+    for t in texts:
+        used = sorted(where.get(t[:80], ()))[:3]
+        L.append('TEXT (OBSERVED) %r%s' % (t[:100], ('  <- used by ' + ', '.join(used)) if used else ''))
+    _say(L or ['nothing matched these checks. That is NOT proof the file is safe.'])
+
+
 def report(path):
     """One investigation report. Short on purpose: each section names the call that gives more."""
     import hashlib
@@ -1553,9 +1602,7 @@ def report(path):
         for r in rs:
             count[str(r['type'])] = count.get(str(r['type']), 0) + 1
         print('\n== RESOURCES (more: resources) ==\n' + (', '.join('%s x%d' % x for x in count.items()) or 'none'))
-    with _quiet():
-        st = strings(path, limit=25)
-    print('\n== NOTABLE TEXTS (more: strings) ==\n' + '\n'.join(x[:110] for x in st))
+    _part('WHAT STANDS OUT (read this first; more: strings, xrefs, pseudo)', _highlights, path)
     if not dotnet and k in ('pe', 'elf'):
         def code():
             c = _code(path)
